@@ -9,7 +9,7 @@
 ╚═╝      ╚═════╝ ╚═════╝╚════╝╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝  ╚═╝
 ```
 
-<h1>FullAgent <sup><code>v4.0.0</code></sup></h1>
+<h1>FullAgent <sup><code>v4.4.1</code></sup></h1>
 
 **Advanced Terminal AI Agent — Pure Python, Real Code, World-Class TUI**
 
@@ -22,10 +22,11 @@
   <a href="https://github.com/cmyolo441-coder/py.test/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-6272a4?style=flat-square" alt="license"></a>
 </p>
 
-*`Event-Sourced Kernel` · `Goal Contracts` · `Self-Healing` · `Temporal Kernel` · `40+ Slash Commands` · `16 Tools` · `Kios API`*
+*`Event-Sourced Kernel` · `Goal Contracts` · `Self-Healing` · `Temporal Kernel` · `40+ Slash Commands` · `118 Tools` · `Kios API`*
 
 <p>
   <a href="#-install-binary--curl-one-liner"><b>Install</b></a> •
+  <a href="#v441--deep-hidden-bug-hunt"><b>What's new in v4.4.1</b></a> •
   <a href="#-run"><b>Run</b></a> •
   <a href="#-what-it-can-do"><b>Features</b></a> •
   <a href="#-slash-commands"><b>Commands</b></a> •
@@ -48,7 +49,7 @@
  ██╔══╝  ██╔══██║                   │ 3. Ask coding questions, edit code… │
  ██║     ██║  ██║                   │ 4. Be specific for the best results │
  ╚═╝     ╚═╝  ╚═╝                   ╰─────────────────────────────────────╯
-  FullAgent CLI v4.0.0
+  FullAgent CLI v4.4.1
 ```
 
 While a swarm is running the frame shows the Qoder-style board and footer:
@@ -116,7 +117,7 @@ without artificial animation delays.
  ██╔══╝  ██╔══██║                   │ 3. Ask coding questions, edit code, run… │
  ██║     ██║  ██║                   │ 4. Be specific for the best results      │
  ╚═╝     ╚═╝  ╚═╝                   ╰──────────────────────────────────────────╯
-  FullAgent CLI v4.0.0
+  FullAgent CLI v4.4.1
   API key · built-in (Gwarden API)
   DeepSeek V4.1 Flash 1017  ·  high
   ~/Desktop  ·  session a1b2c3d4
@@ -145,6 +146,12 @@ Single-file binaries — no Python needed:
 a pip install from source when no binary is published yet. Set `INSTALL_DIR`
 to install elsewhere (e.g. `INSTALL_DIR=$HOME/.local/bin curl -fsSL … | bash`).
 
+Releases are built by CI from `v*` tags ([build-binaries.yml](.github/workflows/build-binaries.yml)):
+the binary is verified with `--version` **and** `--self-check` (every lazily
+imported subsystem is resolved and an Agent is constructed) before the
+release — with Linux x64, Windows x64, macOS arm64 binaries and a wheel —
+is published. The current release is **v4.4.1**.
+
 ## Run
 
 ```bash
@@ -158,9 +165,12 @@ python main.py
 `DeepSeek V4.1 Flash 1017` (Gwarden API) is the default configured model and works without
 manually setting an API key. The app does not impose a five-requests-per-minute
 client cap; when a provider returns a rate-limit response, it honors `Retry-After`
-or waits with backoff and retries until the request succeeds or you cancel
-with `Ctrl+C`. Providers still control their own free-tier capacity and quotas, so
-the app cannot guarantee literally unlimited service.
+or waits with backoff and retries — bounded by a 600 s total-wait budget and
+a 20-attempt cap per call, so a sustained 429 storm fails cleanly with an
+error instead of looping (or sleeping one giant hint) forever. `Ctrl+C`
+cancels any of these waits immediately. Providers still control their own
+free-tier capacity and quotas, so the app cannot guarantee literally
+unlimited service.
 
 Browser automation is optional. Install it with `pip install 'fullagent[browser]'`
 and `python -m playwright install chromium`; if system Chromium is already on
@@ -174,7 +184,8 @@ and `python -m playwright install chromium`; if system Chromium is already on
 - **Search** — regex search through file contents (ripgrep-style), glob files
 - **Web** — fetch URLs, search the web
 - **Agent loop** — the model keeps calling tools until the task is genuinely
-  done (up to 40 iterations), then summarizes
+  done (adaptive turn caps instead of a hard iteration wall mid-task), then
+  summarizes
 - **Temporal Kernel** — every message, tool call, result, and cost is an
   immutable, content-addressed event in an append-only log. State is a pure
   fold of that log, so you can rewind, fork, replay, and verify the timeline
@@ -184,8 +195,8 @@ and `python -m playwright install chromium`; if system Chromium is already on
   approaches land in a dead-end ledger and are blocked deterministically
 - **Judge** — claims are verified against reality with deterministic
   predicates (exit codes, file checks, regex) — never the model's own word
-- **Parallel subagents** — 14 focused specialists run concurrently (up to
-  four live workers; groups can queue up to eight tasks) with per-task roles,
+- **Parallel subagents** — 14 focused specialists run concurrently (12 model
+  calls at once by default, groups up to 32 tasks, 64 queued + running) with per-task roles,
   independent context, bounded steps, live status, cancellation, named batches,
   consolidated result collection, and an audited handoff. `TaskGroup` handles
   parallel read-only review/research; `TaskWriteGroup` enables parallel coding
@@ -290,6 +301,72 @@ last good frame is reused and the error is logged). The
 `terminal doesn't support cursor position requests (CPR)` warning is no
 longer printed.
 
+## v4.4.1 — deep hidden-bug hunt
+
+Nine parallel audit subagents swept the whole codebase (core runtime, TUI,
+tools/subagents, config/state, security/sandbox, network/MCP, jobs/
+background, engines/misc, and the full test suite). Every finding was
+reproduced, verified, and fixed — no drive-by refactors.
+
+**Verification:** test suite **901 passed / 0 failed** (baseline was
+897 passed / 3 failed — all three root-caused and fixed), and
+**152 module self-tests pass** (`python run_selftests.py`; the runner now
+recurses into subpackages like `promptcore/` and `enforcex/`, which were
+previously invisible to it). Binaries for v4.4.1 are built by CI from the
+`v4.4.1` tag (Linux/Windows/macOS + wheel) and verified with `--self-check`
+before publishing.
+
+Highlights by area:
+
+- **Security** — permission deny-rules and permission modes are now
+  actually enforced in the tool-execution path (they were registered but
+  never consulted); the sandbox probe uses the real bwrap command (it
+  false-negatived on merged-usr hosts and silently downgraded to a plain
+  shell), sandboxed/hook/plugin children get an env **allowlist** instead
+  of the full secret-laden parent env, and captured output is spool-capped.
+  `webfetch` fails closed on DNS errors, blocks IPv4-embedded IPv6 forms
+  (`::/96`, 6to4, NAT64), and dials the validated IP at connect time (no
+  check-then-re-resolve TOCTOU). The binary updater verifies size + SHA-256
+  before replacing the executable. `apply_patch` is transactional
+  (validated deletions, grouped sections, rename support, rollback on
+  write failure); symlink delete/move/restore acts on the link, never the
+  target tree. The taint analyzer now seeds parameters, resolves import
+  aliases, tracks tuple/subscript/attribute targets and merges branches.
+- **Core/kernel** — one non-UTF-8 byte in the event log no longer bricks
+  it; fold extension is failure-atomic (no double-counted cost on a poisoned
+  log); rate-limit retries are bounded by attempts *and* a pre-sleep
+  budget check (`Retry-After: 0` forever, or a 3600 s hint, can no longer
+  loop/sleep unbounded); tool timeouts signal cooperative cancellation;
+  snapshot-before-write fails closed.
+- **Jobs/cron/background** — cron DST fall-back can no longer store a
+  `next_run` in the past and refire every poll; due slots are claimed with
+  an atomic CAS (two schedulers on one DB can't double-fire); missed slots
+  fire exactly one coalesced catch-up; job recovery skips still-live jobs
+  and claims pending rows atomically; cancel escalates to SIGKILL for the
+  whole process group even when the leader already died.
+- **State/session** — `config.json`'s two writers merge instead of
+  reverting each other; compaction carries the previous summary forward
+  and never installs an un-compacted fallback; checkpoints capture file
+  state at create time (not first-note) with symlink-safe atomic restore;
+  session switching prefers the JSON snapshot (tool history preserved)
+  and falls back to an archive-backed event scan past the RAM window;
+  session-scoped trackers (cost, checkpoints, todos) reseat on
+  switch/resume.
+- **Engines** — skill/synth validation gates reject aliasing escapes
+  (`e = eval`, `Path.read_text`) and run definition/tests under hard
+  timeouts; violated anti-clauses/invariants block `ACHIEVED` closure;
+  `AGENTS.md` truncation drops weakest-first so the nearest project's
+  rules survive the cap; relevance floors, ReDoS-bounded regex checks,
+  and dozens of crash-class edge fixes (inf/NaN validation, surge-safe
+  encodings, malformed-log coercion).
+- **TUI** — approval state can no longer leak on a print failure; `/exit`
+  and Ctrl+D refuse mid-turn; `/theater cf` no longer mutates the global
+  log branch; ANSI/control sequences from model/tool/file text are
+  stripped before reaching the terminal; subagent stopping moved off the
+  key-handler thread; the swarm pulse obeys app shutdown; borders fit
+  real terminal widths (approve bar, busy tail, overlays, live pane);
+  `run()` teardown is finally-guarded with SIGTERM/SIGHUP handling.
+
 ## Keys
 
 | Key | Action |
@@ -385,7 +462,10 @@ Zero-config: API keys for Kios, Gwarden and Naga are embedded in the build,
 so they work right after installation with no setup. Override anytime via the
 `<PROVIDER>_API_KEY` environment variable or `~/.fullagent/<provider>_api_key`
 (keep the file private); the env var takes precedence, then the key file,
-then the embedded key. NVIDIA is BYOK-only — set `NVIDIA_API_KEY` to enable
+then the embedded key. A key file that exists but is not valid UTF-8 fails
+closed (no key) instead of silently falling back to the embedded one, and
+`FULLAGENT_DISABLE_EMBEDDED_KEYS=1` opts out of the embedded keys entirely
+for a process. NVIDIA is BYOK-only — set `NVIDIA_API_KEY` to enable
 `mistralai/mistral-large-4-1t-a52b`. The Devin provider uses your local
 `devin auth login` session (`devin acp`), no key needed.
 
@@ -415,7 +495,7 @@ fullagent/
   config.py        providers, models, effort levels, paths
   systemprompt.py  the ONE home of every system prompt (single source)
   mastermind.py    prompt coherence: sealed vault, gate, composer, lineage
-  tools.py         16 tools: files, shell, search, real-time web
+  tools.py         17 core tools: files, shell, search, real-time web (118 registered on the agent)
   client.py        streaming OpenAI-compatible client (SSE, retries, cancel)
   agent.py         agent loop: LLM <-> tools, event-sourced on the kernel
   kernel.py        Temporal Kernel: append-only, content-addressed event log
@@ -443,14 +523,17 @@ fullagent/
 ```
 
 The event log lives at `~/.fullagent/eventlog.jsonl` (override the directory
-with `FULLAGENT_HOME`). Each module ships a self-test:
-`python -m fullagent.kernel` (and `.memory`, `.goal`, `.judge`,
-`.roles`, `.autopilot`, `.systemprompt`, `.mastermind`, `.router`,
-`.semantic`, `.speculate`, `.dashboard`, `.daemon`, `.healer`, `.skills`,
-`.council`, `.taint`, `.kgraph`, `.cov`, `.fuzz`, `.mutate`).
+with `FULLAGENT_HOME`). Each module ships a self-test
+(`python -m fullagent.kernel`, `.memory`, `.goal`, `.taint`, …) — run them
+all, including the `promptcore/` and `enforcex/` subpackages, with:
 
-Streaming/UI regressions (no API key needed), from this directory:
-`python -m unittest discover -s tests -v`.
+```bash
+python run_selftests.py        # 152 module self-tests, isolated subprocesses
+python -m pytest tests -q      # 901 tests
+```
+
+CI ([build-binaries.yml](.github/workflows/build-binaries.yml)) runs both
+suites on every `v*` tag before building release binaries.
 
 ## System prompts — one file, one delivery path
 
@@ -537,9 +620,9 @@ from the log.
 | **semantic.py** | Hippocampus 2.0. Every episode, fact and dead-end is embedded via signed feature hashing (stdlib only, no numpy) and recalled by cosine similarity — "how did we solve a similar problem before?", including remembering what *failed*. The index is a pure projection of the log and refreshes itself. Recall is injected into the memory context section each turn. | `/recall <q>` |
 | **speculate.py** | While the model thinks, the agent predicts the read-only calls it will likely make (paths in your message, search verbs, siblings of recent reads) and prefetches them in a background pool. When the model actually asks, the result is served from cache — a hit instead of an execution. Only whitelisted read-only tools can ever be prefetched; a speculative write is structurally impossible. | `/spec` |
 | **dashboard.py** | The X-ray: cost, tokens, goal progress bar, council activity, routing spend, speculation hit-rate, memory counts, verdicts, loop alerts and budget events — one screen, always agreeing with the kernel because it is a fold. | `/dashboard` |
-| **daemon.py** | Mission Control. A mission is a queue of steps advanced one tick at a time; every tick checkpoints, so a restart resumes from the last checkpoint (at most one in-flight tick is lost). A step that exhausts its retries BLOCKS the mission visibly — never silently skipped. Wake conditions are deterministic fold predicates. | `/mission` |
+| **daemon.py** | Mission Control. A mission is a queue of steps advanced one tick at a time; every attempt is sealed *before* execution and every tick checkpoints, so a restart resumes with attempt counts intact (a crash mid-step still counts against its retry budget). A step that exhausts its retries BLOCKS the mission visibly — never silently skipped. Wake conditions are deterministic fold predicates over events sealed since the last daemon event. | `/mission` |
 | **healer.py** | When a tool fails, the healer captures the error, classifies it against a root-cause taxonomy (16 patterns; unknown is honest, never guessed), and seals the lesson. With a fixer + recheck attached it runs the full loop: fix → re-run the original check → only a green re-run counts as healed. Every tool error in the agent loop is captured automatically. | `/heal` |
-| **skills.py** | The self-evolving tool author. A new skill (Python function) passes four gates before it can run: parse → shape (entry fn + docstring) → safety (AST scan: no subprocess/eval/exec/forbidden imports/dunder access/globals) → its own shipped test cases. Passing skills persist to `~/.fullagent/skills/` and register as live tools; failures are sealed with the exact reason. | `/skills` |
+| **skills.py** | The self-evolving tool author. A new skill (Python function) passes four gates before it can run: parse → shape (entry fn + docstring) → safety (AST scan: no subprocess/eval/exec/forbidden imports/dunder access/globals — and no *aliasing* of forbidden names or filesystem reads either) → its own shipped test cases, all under hard timeouts so a non-terminating draft can't hang the gate. Passing skills persist to `~/.fullagent/skills/` and register as live tools; failures are sealed with the exact reason. | `/skills` |
 | **council.py** | Adversarial debate for high-stakes calls: THESIS argues for, ANTITHESIS argues against and must attack the thesis's strongest point, then a BLIND judge sees only the two anonymised arguments (never the question's framing) and decides on argument strength alone. Verdicts carry winner, confidence and reason. | `/council <q>` |
 
 ## v4 — five professional engineering subsystems
