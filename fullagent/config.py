@@ -123,6 +123,10 @@ MODEL_CONTEXT_WINDOWS: dict[str, int] = {
     "inclusionai/ling-3.2-flash:free": 1_048_576,
     # Devin CLI swe-2-flash: 262K context per `devin models list`.
     "swe-2-flash-medium": 262_144,
+    # OpenCode Zen catalog (/models limit.context, verified live):
+    "muse-ember-1.1-free": 1_048_576,
+    "deepseek-v4.1-flash-free": 200_000,
+    "big-pickle": 200_000,
 }
 # Default for models NOT in the table above: assume a small window rather
 # than risk a ~44s doomed request against an unknown cap. A request we can
@@ -273,6 +277,22 @@ PROVIDERS: dict[str, Provider] = {
         api_key="devin-cli",
         color="#f1fa8c",
     ),
+    # Local OpenCode CLI (`opencode run --standalone --agent plan`) — the
+    # official binary drives Zen free models with its own official
+    # prompt, which is exactly how free allowance is granted: direct
+    # API-key calls to the same free models hit FreeUsageLimitError
+    # (verified live 2026-12-10: /models works with the key, chat
+    # completions on free models return 429). No HTTP endpoint and no
+    # key in this process — auth is the `opencode auth` login stored by
+    # the OpenCode binary itself. client.chat_stream routes
+    # provider.key == "opencode-cli" to fullagent.opencodecli.
+    "opencode-cli": Provider(
+        key="opencode-cli",
+        name="OpenCode CLI (free)",
+        base_url="opencode-cli://local",
+        api_key="opencode-cli",
+        color="#50fa7b",
+    ),
 }
 
 MODELS: list[Model] = [
@@ -321,6 +341,19 @@ MODELS: list[Model] = [
     Model("swe-2-flash-medium", "devin", "SWE-2 Flash Medium",
           tag="devin · free", supports_tools=True, supports_reasoning=True,
           context_window=262_144),
+    # OpenCode Zen free models via the local opencode binary (see the
+    # opencode-cli provider above). Context windows from the live
+    # /models listing (limit.context): muse-ember 1M, the others 200k.
+    Model("muse-ember-1.1-free", "opencode-cli", "Muse Ember 1.1 Free",
+          tag="opencode · free", supports_tools=True,
+          supports_reasoning=True, context_window=1_048_576),
+    Model("deepseek-v4.1-flash-free", "opencode-cli",
+          "DeepSeek V4.1 Flash Free (OpenCode)", tag="opencode · free",
+          supports_tools=True, supports_reasoning=True,
+          context_window=200_000),
+    Model("big-pickle", "opencode-cli", "Big Pickle",
+          tag="opencode · free", supports_tools=True,
+          supports_reasoning=True, context_window=200_000),
 ]
 # Fastest route measured 2026-10-21: default to it.
 DEFAULT_MODEL_ID = "deepseek-v4.1-flash-1017"
@@ -593,7 +626,8 @@ def _self_check() -> None:
         assert key == p.key, f"provider dict key {key!r} != Provider.key {p.key!r}"
         # "devin://" is the local-CLI pseudo-scheme (no HTTP endpoint);
         # every other provider must be a real http(s) base_url.
-        assert p.base_url.startswith(("https://", "http://", "devin://")), \
+        assert p.base_url.startswith(
+            ("https://", "http://", "devin://", "opencode-cli://")), \
             f"provider {key!r} has bad base_url {p.base_url!r}"
     seen: set[str] = set()
     for m in MODELS:

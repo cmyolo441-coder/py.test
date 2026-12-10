@@ -20,7 +20,7 @@ def test_provider_outage_does_not_auto_switch_or_retry_another_model(
     selected = config.DEFAULT_MODEL_ID
     assert selected in model_ids
     assert all(m.provider in ("kios", "gwarden", "nvidia", "naga",
-                              "devin") for m in config.MODELS)
+                              "devin", "opencode-cli") for m in config.MODELS)
     alternate = "removed/provider-model"
     cfg = SimpleNamespace(
         model_id=selected,
