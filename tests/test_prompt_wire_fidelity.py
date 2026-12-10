@@ -210,18 +210,13 @@ class WireFidelity(unittest.TestCase):
         self.assertEqual(sum(m["role"] == "system" for m in p["messages"]), 1)
 
     def test_free_models_and_provider_fallback_chain(self):
-        """Every configured model (kios/naga/gwarden/free...) -> same bytes;
+        """Every configured model (kios/gwarden/nvidia...) -> same bytes;
         and a fallback from one provider to another resends the same prompt."""
         from fullagent.config import MODELS
         s = FakeSession([])
         for m in MODELS:
             prov = _provider(m.provider)
             msgs = _conv()
-            # CLI backends (devin / opencode-cli) have no HTTP wire to
-            # capture: client.chat_stream routes them to a subprocess
-            # backend, so there is no JSON body for FakeSession to record.
-            if m.provider in ("devin", "opencode-cli") or "devin" in m.provider:
-                continue
             self._run(s, lambda: client.chat_stream(prov, m, EFFORTS[2], msgs, None))
         self.assertGreaterEqual(len(s.bodies), 3)
         _assert_first_is_system(self, s.bodies)

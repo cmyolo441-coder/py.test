@@ -6,20 +6,18 @@ from fullagent.config import Model, Provider
 
 def test_configured_providers():
     assert list(config.PROVIDERS) == [
-        "kios", "gwarden", "nvidia", "naga", "devin", "opencode-cli"]
+        "kios", "gwarden", "nvidia", "naga"]
     assert {m.id for m in config.MODELS if m.provider == "kios"} == {
         "mistral-large-4", "ernie-5.5-flash-preview"}
     assert {m.id for m in config.MODELS} == {
         "deepseek-v4.1-flash-1017", "gemini-4-argon",
         "mistral-large-4", "ernie-5.5-flash-preview",
-        "mistralai/mistral-large-4-1t-a52b",
-        "baidu/ernie-5.5-flash-preview:free",
-        "inclusionai/ling-3.2-flash:free", "swe-2-flash-medium",
-        "muse-ember-1.1-free", "deepseek-v4.1-flash-free", "big-pickle",
-        "flint-v1.1-free", "hy4-flash-free", "iceman-free",
-        "mimo-v2.6-flash-free", "nemotron-3.5-lightning-free",
-        "nemotron-3.5-super-vl-free", "seaglass-alpha-free",
-        "subq-savant-1.4-free"}
+        "mistralai/mistral-large-4-1t-a52b"}
+    # Naga provider kept (API key + base_url), but it ships no models.
+    naga = config.PROVIDERS["naga"]
+    assert naga.base_url == "https://api.naga.ac/v1"
+    assert naga.api_key, "naga must keep its embedded zero-config key"
+    assert not [m for m in config.MODELS if m.provider == "naga"]
     assert config.DEFAULT_MODEL_ID == "deepseek-v4.1-flash-1017"
     gwarden = config.PROVIDERS["gwarden"]
     assert gwarden.base_url == "https://gwarden.su/v1"

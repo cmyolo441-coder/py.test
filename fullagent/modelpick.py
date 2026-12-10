@@ -111,8 +111,8 @@ def resolve_model(query: str) -> Model | None:
     # 3. substring of id or label -> best difflib score among those.
     # Segment-exact matches (a [-._ ]-separated component of the id/label
     # EQUALS the query) outrank mere substring hits: plain difflib ratio
-    # is biased toward the SHORTEST id containing the substring, so
-    # "flash" landed on swe-2-flash-medium over the flash flagship.
+    # is biased toward the SHORTEST id containing the substring, so a
+    # short id could win over the flagship whose name contains it.
     sub = [m for m in MODELS if ql in m.id.lower() or ql in m.label.lower()]
     if sub:
         def _score(m) -> tuple:

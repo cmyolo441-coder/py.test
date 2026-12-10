@@ -3447,10 +3447,10 @@ class UI:
                 w = max(20, self._width() - 8)
                 if kind == "live":
                     rows = self._live_rows(ev, w)
-                    title = self._devin_title(ev)
+                    title = self._tool_title(ev)
                 else:
                     rows = self._generic_rows(ev)
-                    title = self._devin_title(ev)
+                    title = self._tool_title(ev)
                 head = Text()
                 head.append(" ⏺ ", style=f"bold {C['accent']}")
                 head.append(f"detail · {title}", style=f"bold {C['fg']}")
@@ -6921,10 +6921,10 @@ class UI:
         t.append(text, style=f"bold {C['fg']}")
         self.console.print(t)
 
-    # Devin-style titles + bodies for every tool that is not a live-action
+    # Tool titles + bodies for every tool that is not a live-action
     # block (glob / search / list / web / file-ops). One ⏺ header on call,
     # one │/└ body on result — no ⚙ gear lines, no ✓ lines.
-    _DEVIN_VERB = {
+    _TOOL_VERB = {
         "glob_files": "Globbed",
         "search_files": "Searched",
         "list_dir": "Listed",
@@ -6937,24 +6937,24 @@ class UI:
         "web_search": "Searched the web",
         "live_shell_reset": "Reset the shell session",
     }
-    _DEVIN_ARG = {
+    _TOOL_ARG = {
         "glob_files": "pattern", "search_files": "pattern",
         "list_dir": "path", "file_info": "path",
         "create_directory": "path", "delete_path": "path",
         "copy_path": "src", "move_path": "src",
         "web_fetch": "url", "web_search": "query",
     }
-    _DEVIN_PATH_ARG = {"list_dir", "file_info", "create_directory",
+    _TOOL_PATH_ARG = {"list_dir", "file_info", "create_directory",
                        "delete_path", "copy_path", "move_path"}
 
-    def _devin_title(self, ev: ToolEvent) -> str:
-        verb = self._DEVIN_VERB.get(ev.name,
+    def _tool_title(self, ev: ToolEvent) -> str:
+        verb = self._TOOL_VERB.get(ev.name,
                                     ev.name.replace("_", " ").strip())
-        key = self._DEVIN_ARG.get(ev.name)
+        key = self._TOOL_ARG.get(ev.name)
         arg = ""
         if key and ev.args.get(key) is not None:
             raw = str(ev.args[key])
-            arg = self._rel_path(raw) if ev.name in self._DEVIN_PATH_ARG \
+            arg = self._rel_path(raw) if ev.name in self._TOOL_PATH_ARG \
                 else raw
             if len(arg) > 60:
                 arg = arg[:57] + "…"
@@ -6966,7 +6966,7 @@ class UI:
     def _tool_call_line(self, ev: ToolEvent) -> Text:
         t = Text()
         t.append(" ⏺ ", style=f"bold {C['accent']}")
-        t.append(self._devin_title(ev), style=f"bold {C['fg']}")
+        t.append(self._tool_title(ev), style=f"bold {C['fg']}")
         return t
 
     def _generic_rows(self, ev: ToolEvent) -> list:
@@ -7041,7 +7041,7 @@ class UI:
         return t
 
     # ------------------------------------------------------------------
-    # Live-action blocks, Devin-CLI style:
+    # Live-action blocks:
     #
     #  ⏺ Ran command               ⏺ Wrote ./webhack/example.md
     #  │ $ ls -la                  │  1 +  # AI ke baare mein
@@ -7056,7 +7056,7 @@ class UI:
     # ------------------------------------------------------------------
 
     def _rel_path(self, path: str) -> str:
-        """Devin-style path display: relative to cwd with a ./ prefix."""
+        """Path display: relative to cwd with a ./ prefix."""
         if not path:
             return ""
         try:
@@ -7108,7 +7108,7 @@ class UI:
     def _diff_rows(old: str, new: str, start: int) -> list:
         """Rows of (line_no, marker, color, text) for the edit diff view.
         Old-side and new-side numbers both start at the hunk's file line,
-        exactly like Devin's edit blocks."""
+        exactly like the live edit blocks."""
         old_lines = old.splitlines()
         new_lines = new.splitlines()
         sm = difflib.SequenceMatcher(None, old_lines, new_lines,
@@ -7119,7 +7119,7 @@ class UI:
         for tag, i1, i2, j1, j2 in sm.get_opcodes():
             if tag == "equal":
                 # context before any change keeps old-file numbers; context
-                # after a change switches to new-file numbers (Devin style)
+                # after a change switches to new-file numbers
                 base = j if changed else i
                 for k in range(i1, i2):
                     rows.append((base + (k - i1), "   ", C["fg"],
@@ -7254,7 +7254,7 @@ class UI:
 
 
     def _live_block(self, ev: ToolEvent) -> Text:
-        """Devin-CLI style live-action block (see banner above). The header
+        """Live-action block (see banner above). The header
         is printed when the tool starts; the │/└ body when it finishes."""
         rel = self._rel_path(str(ev.args.get("path", "")))
         t = Text()

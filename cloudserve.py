@@ -137,8 +137,7 @@ def _ensure_working_model(cfg) -> str:
     if has_key(current):
         return current
     for mid in ("deepseek-v4.1-flash-1017", "mistral-large-4",
-                "ernie-5.5-flash-preview",
-                "baidu/ernie-5.5-flash-preview:free"):
+                "ernie-5.5-flash-preview"):
         if has_key(mid):
             cfg.model_id = mid
             return mid

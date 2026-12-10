@@ -111,7 +111,7 @@ def spinner_color(i: int) -> str:
 
 def boot_reveal(console, render: Callable[[], object],
                 delay: float = 0.028) -> None:
-    """Reveal a rendered block line-by-line (Devin/Qoder-style boot).
+    """Reveal a rendered block line-by-line (staggered boot reveal).
 
     `render()` returns a rich renderable (already built once, so layout
     never changes mid-reveal); we capture its lines via the console

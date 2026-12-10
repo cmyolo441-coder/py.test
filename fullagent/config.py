@@ -115,26 +115,6 @@ MODEL_CONTEXT_WINDOWS: dict[str, int] = {
     "mistral-large-4": 262_144,
     # no published served window yet: stay conservative
     "ernie-5.5-flash-preview": 128_000,
-    # Naga catalog (api.naga.ac /models, 2026-11-15): 1,024,000-token window,
-    # tools + reasoning supported natively, free tier.
-    "baidu/ernie-5.5-flash-preview:free": 1_024_000,
-    # Naga catalog metadata (2026-11-17): 1,048,576-token window,
-    # text+image input, reasoning_effort native, free tier.
-    "inclusionai/ling-3.2-flash:free": 1_048_576,
-    # Devin CLI swe-2-flash: 262K context per `devin models list`.
-    "swe-2-flash-medium": 262_144,
-    # OpenCode Zen catalog (/models limit.context, verified live):
-    "muse-ember-1.1-free": 1_048_576,
-    "deepseek-v4.1-flash-free": 200_000,
-    "big-pickle": 200_000,
-    "flint-v1.1-free": 262_144,
-    "hy4-flash-free": 1_048_576,
-    "iceman-free": 262_144,
-    "mimo-v2.6-flash-free": 200_000,
-    "nemotron-3.5-lightning-free": 262_144,
-    "nemotron-3.5-super-vl-free": 1_048_576,
-    "seaglass-alpha-free": 1_048_576,
-    "subq-savant-1.4-free": 4_194_304,
 }
 # Default for models NOT in the table above: assume a small window rather
 # than risk a ~44s doomed request against an unknown cap. A request we can
@@ -275,32 +255,6 @@ PROVIDERS: dict[str, Provider] = {
         api_key=_provider_api_key("naga"),
         color="#ff79c6",
     ),
-    # Local Devin CLI (`devin acp` over stdio) — no HTTP endpoint and no
-    # API key; auth is the `devin auth login` session. client.chat_stream
-    # routes provider.key == "devin" to fullagent.devincli instead of HTTP.
-    "devin": Provider(
-        key="devin",
-        name="Devin CLI",
-        base_url="devin://local",
-        api_key="devin-cli",
-        color="#f1fa8c",
-    ),
-    # Local OpenCode CLI (`opencode run --standalone --agent plan`) — the
-    # official binary drives Zen free models with its own official
-    # prompt, which is exactly how free allowance is granted: direct
-    # API-key calls to the same free models hit FreeUsageLimitError
-    # (verified live 2026-12-10: /models works with the key, chat
-    # completions on free models return 429). No HTTP endpoint and no
-    # key in this process — auth is the `opencode auth` login stored by
-    # the OpenCode binary itself. client.chat_stream routes
-    # provider.key == "opencode-cli" to fullagent.opencodecli.
-    "opencode-cli": Provider(
-        key="opencode-cli",
-        name="OpenCode CLI (free)",
-        base_url="opencode-cli://local",
-        api_key="opencode-cli",
-        color="#50fa7b",
-    ),
 }
 
 MODELS: list[Model] = [
@@ -329,68 +283,6 @@ MODELS: list[Model] = [
           "Mistral Large 4 (NVIDIA)", tag="nvidia", supports_tools=True,
           context_window=model_context_window(
               "mistralai/mistral-large-4-1t-a52b")),
-    # Naga free route: 1M context, tools + reasoning verified live
-    # 2026-11-15 (chat/completions, SSE stream, tool_calls all OK).
-    Model("baidu/ernie-5.5-flash-preview:free", "naga",
-          "ERNIE 5.5 Flash (Naga)", tag="naga · free",
-          supports_tools=True, supports_reasoning=True,
-          context_window=model_context_window(
-              "baidu/ernie-5.5-flash-preview:free")),
-    # Naga free route: Ling 3.2 Flash — 1M context, multimodal, tools +
-    # reasoning verified live 2026-11-17 (chat, SSE stream, tool_calls).
-    Model("inclusionai/ling-3.2-flash:free", "naga",
-          "Ling 3.2 Flash (Naga)", tag="naga · free",
-          supports_tools=True, supports_reasoning=True,
-          context_window=model_context_window(
-              "inclusionai/ling-3.2-flash:free")),
-    # Devin CLI swe-2-flash family — the free tier model. 262K context per
-    # `devin models list`. Tool calling is bridged through <tool_call>
-    # markup by fullagent.devincli.
-    Model("swe-2-flash-medium", "devin", "SWE-2 Flash Medium",
-          tag="devin · free", supports_tools=True, supports_reasoning=True,
-          context_window=262_144),
-    # OpenCode Zen free models via the local opencode binary (see the
-    # opencode-cli provider above). Context windows from the live
-    # /models listing (limit.context): muse-ember 1M, the others 200k.
-    Model("muse-ember-1.1-free", "opencode-cli", "Muse Ember 1.1 Free",
-          tag="opencode · free", supports_tools=True,
-          supports_reasoning=True, context_window=1_048_576),
-    Model("deepseek-v4.1-flash-free", "opencode-cli",
-          "DeepSeek V4.1 Flash Free (OpenCode)", tag="opencode · free",
-          supports_tools=True, supports_reasoning=True,
-          context_window=200_000),
-    Model("big-pickle", "opencode-cli", "Big Pickle",
-          tag="opencode · free", supports_tools=True,
-          supports_reasoning=True, context_window=200_000),
-    # Remaining Zen free models verified live through the bridge
-    # (2026-12-10, OK replies + usage via opencode-cli). jev-1.13-free
-    # is listed by /models but unavailable in the CLI registry — excluded.
-    Model("flint-v1.1-free", "opencode-cli", "Flint 1.1 Free",
-          tag="opencode · free", supports_tools=True,
-          supports_reasoning=True, context_window=262_144),
-    Model("hy4-flash-free", "opencode-cli", "Hy4 Flash Free",
-          tag="opencode · free", supports_tools=True,
-          supports_reasoning=True, context_window=1_048_576),
-    Model("iceman-free", "opencode-cli", "Iceman Free",
-          tag="opencode · free", supports_tools=True,
-          supports_reasoning=True, context_window=262_144),
-    Model("mimo-v2.6-flash-free", "opencode-cli", "MiMo-V2.6-Flash Free",
-          tag="opencode · free", supports_tools=True,
-          supports_reasoning=True, context_window=200_000),
-    Model("nemotron-3.5-lightning-free", "opencode-cli",
-          "Nemotron 3.5 Lightning Free", tag="opencode · free",
-          supports_tools=True, supports_reasoning=True,
-          context_window=262_144),
-    Model("nemotron-3.5-super-vl-free", "opencode-cli",
-          "Nemotron 3.5 Super VL Free", tag="opencode · free",
-          supports_tools=True, supports_reasoning=True,
-          context_window=1_048_576),
-    Model("seaglass-alpha-free", "opencode-cli", "Seaglass Alpha Free",
-          tag="opencode · free", supports_tools=True,
-          supports_reasoning=True, context_window=1_048_576),
-    Model("subq-savant-1.4-free", "opencode-cli", "SubQ Savant 1.4 Free",
-          tag="opencode · free", supports_tools=True,
-          supports_reasoning=True, context_window=4_194_304),
 ]
 # Fastest route measured 2026-10-21: default to it.
 DEFAULT_MODEL_ID = "deepseek-v4.1-flash-1017"
@@ -661,10 +553,8 @@ def _self_check() -> None:
     assert PROVIDERS, "no providers defined"
     for key, p in PROVIDERS.items():
         assert key == p.key, f"provider dict key {key!r} != Provider.key {p.key!r}"
-        # "devin://" is the local-CLI pseudo-scheme (no HTTP endpoint);
-        # every other provider must be a real http(s) base_url.
-        assert p.base_url.startswith(
-            ("https://", "http://", "devin://", "opencode-cli://")), \
+        # every provider must be a real http(s) base_url.
+        assert p.base_url.startswith(("https://", "http://")), \
             f"provider {key!r} has bad base_url {p.base_url!r}"
     seen: set[str] = set()
     for m in MODELS:

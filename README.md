@@ -9,7 +9,7 @@
 ╚═╝      ╚═════╝ ╚═════╝╚════╝╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝  ╚═╝
 ```
 
-<h1>FullAgent <sup><code>v4.4.4</code></sup></h1>
+<h1>FullAgent <sup><code>v4.4.5</code></sup></h1>
 
 **Advanced Terminal AI Agent — Pure Python, Real Code, World-Class TUI**
 
@@ -49,7 +49,7 @@
  ██╔══╝  ██╔══██║                   │ 3. Ask coding questions, edit code… │
  ██║     ██║  ██║                   │ 4. Be specific for the best results │
  ╚═╝     ╚═╝  ╚═╝                   ╰─────────────────────────────────────╯
-  FullAgent CLI v4.4.4
+  FullAgent CLI v4.4.5
 ```
 
 While a swarm is running the frame shows the Qoder-style board and footer:
@@ -117,7 +117,7 @@ without artificial animation delays.
  ██╔══╝  ██╔══██║                   │ 3. Ask coding questions, edit code, run… │
  ██║     ██║  ██║                   │ 4. Be specific for the best results      │
  ╚═╝     ╚═╝  ╚═╝                   ╰──────────────────────────────────────────╯
-  FullAgent CLI v4.4.4
+  FullAgent CLI v4.4.5
   API key · built-in (Gwarden API)
   DeepSeek V4.1 Flash 1017  ·  high
   ~/Desktop  ·  session a1b2c3d4
@@ -150,7 +150,7 @@ Releases are built by CI from `v*` tags ([build-binaries.yml](.github/workflows/
 the binary is verified with `--version` **and** `--self-check` (every lazily
 imported subsystem is resolved and an Agent is constructed) before the
 release — with Linux x64, Windows x64, macOS arm64 binaries and a wheel —
-is published. The current release is **v4.4.4**.
+is published. The current release is **v4.4.5**.
 
 ## Run
 
@@ -301,60 +301,16 @@ last good frame is reused and the error is logged). The
 `terminal doesn't support cursor position requests (CPR)` warning is no
 longer printed.
 
-### v4.4.2 — OpenCode free models via the local CLI bridge
+## v4.4.5 — OpenCode/Devin CLI backends removed, Naga models removed
 
-OpenCode's free Zen models (`muse-ember-1.1-free`, `deepseek-v4.1-flash-free`,
-`big-pickle`) now work in FullAgent through the **`opencode-cli` provider**:
-FullAgent spawns the official `opencode` binary (`run --standalone --agent
-plan --format json`, in an empty temp cwd) as its model backend — the same
-pattern as the Devin CLI provider. This matters because the free allowance
-is granted to the official client's traffic: direct API-key calls to the
-same free models return `429 FreeUsageLimitError` even with the correct key,
-endpoint and headers (verified live), while the binary's own requests
-succeed. The bridge flattens history via the Devin prompt builder, parses
-`<tool_call>` markup back into structured tool calls, and streams text
-events to the UI. Requirements: `opencode` on PATH (or
-`FULLAGENT_OPENCODE_BIN`) and a logged-in OpenCode account
-(`opencode auth login`). No API key is stored by FullAgent for this
-provider.
-
-### v4.4.4 — CLI-bridge tool calls no longer strand as raw markup
-
-The `devincli`/`opencodecli` tool-call parser used to fail silently on
-the most common real-world shape: a large `write_file` whose JSON
-`content` contained raw newlines or unescaped quotes (strict JSON
-rejects both). The whole `<tool_call>` block then came back as plain
-assistant text — the user saw raw markup dumped in the terminal, the
-turn "finished" after ~2 minutes, and **no file was written**. Fixes:
-
-- JSON decoding is now `strict=False` (raw control characters inside
-  strings are tolerated), and a schema-aware salvage recovers
-  almost-JSON bodies: declared argument keys bound the values, each
-  key accepted once so look-alike text inside file content can't split
-  it, and only `\\"` is unescaped in raw mode so legitimate backslash
-  sequences in code (`\\d`, `\\n` in string literals) survive intact.
-- The OpenCode bridge now instructs the model to prefer the
-  escaping-free `<arg_key>/<arg_value>` form for multiline/large
-  arguments, and to write files over ~200 lines in marker-appended
-  chunks (`# __APPEND_NEXT__` + `edit_file`) instead of one giant call.
-- `<tool_call>` markup is hidden from the live token stream (the UI
-  renders tool events itself), and an unparseable call is retried once
-  silently with a format correction instead of ending the turn.
-
-Verified live through the bridge (muse-ember-1.1-free): a generated
-`write_file` executes and compiles; all parser regression cases
-(valid JSON, raw newlines, unescaped quotes, arg-tag form, look-alike
-keys inside content) pass.
-
-### v4.4.3 — every working OpenCode free model
-
-All remaining Zen free models were tested live through the bridge and
-added: `flint-v1.1-free`, `hy4-flash-free`, `iceman-free`,
-`mimo-v2.6-flash-free`, `nemotron-3.5-lightning-free`,
-`nemotron-3.5-super-vl-free`, `seaglass-alpha-free` and
-`subq-savant-1.4-free` (4M context) — eleven `opencode-cli` models in
-total. `jev-1.13-free` is listed by `/models` but unavailable in the
-CLI registry, so it is deliberately not shipped.
+The local CLI bridge backends are gone: the OpenCode CLI provider
+(`opencodecli.py`, eleven free Zen models) and the Devin CLI provider
+(`devincli.py`, `swe-2-flash-medium`) are removed entirely — files,
+providers, models, client routing, docs and their tests. The Naga
+provider itself is kept (embedded key and `https://api.naga.ac/v1`
+base URL unchanged); only its two shipped models were removed, so
+Naga currently configures no models. Remaining: Kios, Gwarden and
+NVIDIA models (five total, four providers configured).
 
 ## v4.4.1 — deep hidden-bug hunt
 
@@ -495,7 +451,7 @@ tokens, temperature, and reasoning effort.
 
 ## Models & providers
 
-Nineteen models ship across six providers:
+Five models ship across four providers:
 
 | Model | Provider | Tag | Context |
 |---|---|---|---|
@@ -504,20 +460,6 @@ Nineteen models ship across six providers:
 | `mistral-large-4` | Kios | kios | 262k |
 | `ernie-5.5-flash-preview` | Kios | kios | 128k |
 | `mistralai/mistral-large-4-1t-a52b` | NVIDIA | nvidia (BYOK) | 262k |
-| `baidu/ernie-5.5-flash-preview:free` | Naga | naga · free | 1.0m |
-| `inclusionai/ling-3.2-flash:free` | Naga | naga · free | 1.0m |
-| `swe-2-flash-medium` | Devin CLI | devin · free | 262k |
-| `muse-ember-1.1-free` | OpenCode CLI | opencode · free | 1.0m |
-| `deepseek-v4.1-flash-free` | OpenCode CLI | opencode · free | 200k |
-| `big-pickle` | OpenCode CLI | opencode · free | 200k |
-| `flint-v1.1-free` | OpenCode CLI | opencode · free | 262k |
-| `hy4-flash-free` | OpenCode CLI | opencode · free | 1.0m |
-| `iceman-free` | OpenCode CLI | opencode · free | 262k |
-| `mimo-v2.6-flash-free` | OpenCode CLI | opencode · free | 200k |
-| `nemotron-3.5-lightning-free` | OpenCode CLI | opencode · free | 262k |
-| `nemotron-3.5-super-vl-free` | OpenCode CLI | opencode · free | 1.0m |
-| `seaglass-alpha-free` | OpenCode CLI | opencode · free | 1.0m |
-| `subq-savant-1.4-free` | OpenCode CLI | opencode · free | 4.0m |
 
 `deepseek-v4.1-flash-1017` is the fastest route we measured
 (~1s to first token); it is the default and runs with reasoning disabled so
@@ -532,8 +474,7 @@ then the embedded key. A key file that exists but is not valid UTF-8 fails
 closed (no key) instead of silently falling back to the embedded one, and
 `FULLAGENT_DISABLE_EMBEDDED_KEYS=1` opts out of the embedded keys entirely
 for a process. NVIDIA is BYOK-only — set `NVIDIA_API_KEY` to enable
-`mistralai/mistral-large-4-1t-a52b`. The Devin provider uses your local
-`devin auth login` session (`devin acp`), no key needed.
+`mistralai/mistral-large-4-1t-a52b`.
 
 | Provider | Base URL | Key required? |
 |---|---|---|
@@ -541,8 +482,6 @@ for a process. NVIDIA is BYOK-only — set `NVIDIA_API_KEY` to enable
 | Gwarden API | `https://gwarden.su/v1` | No (embedded zero-config key) |
 | NVIDIA API | `https://integrate.api.nvidia.com/v1` | Yes (`NVIDIA_API_KEY`) |
 | Naga API | `https://api.naga.ac/v1` | No (embedded zero-config key) |
-| Devin CLI | `devin://local` | No (`devin auth login` session) |
-| OpenCode CLI | `opencode-cli://local` | No (`opencode auth` login; local binary required) |
 
 `/models list` shows configured models; `/model` or Ctrl+T opens the selector.
 The turn stays on its selected model during an outage; no automatic provider
@@ -564,8 +503,6 @@ fullagent/
   mastermind.py    prompt coherence: sealed vault, gate, composer, lineage
   tools.py         17 core tools: files, shell, search, real-time web (118 registered on the agent)
   client.py        streaming OpenAI-compatible client (SSE, retries, cancel)
-  devincli.py      Devin CLI backend — `devin acp` subprocess as a model
-  opencodecli.py   OpenCode CLI backend — free Zen models via `opencode run`
   agent.py         agent loop: LLM <-> tools, event-sourced on the kernel
   kernel.py        Temporal Kernel: append-only, content-addressed event log
   memory.py        episodic memory + dead-end ledger (fold-derived)
