@@ -15,7 +15,11 @@ def test_configured_providers():
         "mistralai/mistral-large-4-1t-a52b",
         "baidu/ernie-5.5-flash-preview:free",
         "inclusionai/ling-3.2-flash:free", "swe-2-flash-medium",
-        "muse-ember-1.1-free", "deepseek-v4.1-flash-free", "big-pickle"}
+        "muse-ember-1.1-free", "deepseek-v4.1-flash-free", "big-pickle",
+        "flint-v1.1-free", "hy4-flash-free", "iceman-free",
+        "mimo-v2.6-flash-free", "nemotron-3.5-lightning-free",
+        "nemotron-3.5-super-vl-free", "seaglass-alpha-free",
+        "subq-savant-1.4-free"}
     assert config.DEFAULT_MODEL_ID == "deepseek-v4.1-flash-1017"
     gwarden = config.PROVIDERS["gwarden"]
     assert gwarden.base_url == "https://gwarden.su/v1"

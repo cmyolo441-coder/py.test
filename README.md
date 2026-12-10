@@ -9,7 +9,7 @@
 ╚═╝      ╚═════╝ ╚═════╝╚════╝╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝  ╚═╝
 ```
 
-<h1>FullAgent <sup><code>v4.4.2</code></sup></h1>
+<h1>FullAgent <sup><code>v4.4.3</code></sup></h1>
 
 **Advanced Terminal AI Agent — Pure Python, Real Code, World-Class TUI**
 
@@ -49,7 +49,7 @@
  ██╔══╝  ██╔══██║                   │ 3. Ask coding questions, edit code… │
  ██║     ██║  ██║                   │ 4. Be specific for the best results │
  ╚═╝     ╚═╝  ╚═╝                   ╰─────────────────────────────────────╯
-  FullAgent CLI v4.4.2
+  FullAgent CLI v4.4.3
 ```
 
 While a swarm is running the frame shows the Qoder-style board and footer:
@@ -117,7 +117,7 @@ without artificial animation delays.
  ██╔══╝  ██╔══██║                   │ 3. Ask coding questions, edit code, run… │
  ██║     ██║  ██║                   │ 4. Be specific for the best results      │
  ╚═╝     ╚═╝  ╚═╝                   ╰──────────────────────────────────────────╯
-  FullAgent CLI v4.4.2
+  FullAgent CLI v4.4.3
   API key · built-in (Gwarden API)
   DeepSeek V4.1 Flash 1017  ·  high
   ~/Desktop  ·  session a1b2c3d4
@@ -150,7 +150,7 @@ Releases are built by CI from `v*` tags ([build-binaries.yml](.github/workflows/
 the binary is verified with `--version` **and** `--self-check` (every lazily
 imported subsystem is resolved and an Agent is constructed) before the
 release — with Linux x64, Windows x64, macOS arm64 binaries and a wheel —
-is published. The current release is **v4.4.2**.
+is published. The current release is **v4.4.3**.
 
 ## Run
 
@@ -318,6 +318,16 @@ events to the UI. Requirements: `opencode` on PATH (or
 (`opencode auth login`). No API key is stored by FullAgent for this
 provider.
 
+### v4.4.3 — every working OpenCode free model
+
+All remaining Zen free models were tested live through the bridge and
+added: `flint-v1.1-free`, `hy4-flash-free`, `iceman-free`,
+`mimo-v2.6-flash-free`, `nemotron-3.5-lightning-free`,
+`nemotron-3.5-super-vl-free`, `seaglass-alpha-free` and
+`subq-savant-1.4-free` (4M context) — eleven `opencode-cli` models in
+total. `jev-1.13-free` is listed by `/models` but unavailable in the
+CLI registry, so it is deliberately not shipped.
+
 ## v4.4.1 — deep hidden-bug hunt
 
 Nine parallel audit subagents swept the whole codebase (core runtime, TUI,
@@ -457,7 +467,7 @@ tokens, temperature, and reasoning effort.
 
 ## Models & providers
 
-Eleven models ship across six providers:
+Nineteen models ship across six providers:
 
 | Model | Provider | Tag | Context |
 |---|---|---|---|
@@ -472,6 +482,14 @@ Eleven models ship across six providers:
 | `muse-ember-1.1-free` | OpenCode CLI | opencode · free | 1.0m |
 | `deepseek-v4.1-flash-free` | OpenCode CLI | opencode · free | 200k |
 | `big-pickle` | OpenCode CLI | opencode · free | 200k |
+| `flint-v1.1-free` | OpenCode CLI | opencode · free | 262k |
+| `hy4-flash-free` | OpenCode CLI | opencode · free | 1.0m |
+| `iceman-free` | OpenCode CLI | opencode · free | 262k |
+| `mimo-v2.6-flash-free` | OpenCode CLI | opencode · free | 200k |
+| `nemotron-3.5-lightning-free` | OpenCode CLI | opencode · free | 262k |
+| `nemotron-3.5-super-vl-free` | OpenCode CLI | opencode · free | 1.0m |
+| `seaglass-alpha-free` | OpenCode CLI | opencode · free | 1.0m |
+| `subq-savant-1.4-free` | OpenCode CLI | opencode · free | 4.0m |
 
 `deepseek-v4.1-flash-1017` is the fastest route we measured
 (~1s to first token); it is the default and runs with reasoning disabled so

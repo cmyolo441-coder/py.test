@@ -127,6 +127,14 @@ MODEL_CONTEXT_WINDOWS: dict[str, int] = {
     "muse-ember-1.1-free": 1_048_576,
     "deepseek-v4.1-flash-free": 200_000,
     "big-pickle": 200_000,
+    "flint-v1.1-free": 262_144,
+    "hy4-flash-free": 1_048_576,
+    "iceman-free": 262_144,
+    "mimo-v2.6-flash-free": 200_000,
+    "nemotron-3.5-lightning-free": 262_144,
+    "nemotron-3.5-super-vl-free": 1_048_576,
+    "seaglass-alpha-free": 1_048_576,
+    "subq-savant-1.4-free": 4_194_304,
 }
 # Default for models NOT in the table above: assume a small window rather
 # than risk a ~44s doomed request against an unknown cap. A request we can
@@ -354,6 +362,35 @@ MODELS: list[Model] = [
     Model("big-pickle", "opencode-cli", "Big Pickle",
           tag="opencode · free", supports_tools=True,
           supports_reasoning=True, context_window=200_000),
+    # Remaining Zen free models verified live through the bridge
+    # (2026-12-10, OK replies + usage via opencode-cli). jev-1.13-free
+    # is listed by /models but unavailable in the CLI registry — excluded.
+    Model("flint-v1.1-free", "opencode-cli", "Flint 1.1 Free",
+          tag="opencode · free", supports_tools=True,
+          supports_reasoning=True, context_window=262_144),
+    Model("hy4-flash-free", "opencode-cli", "Hy4 Flash Free",
+          tag="opencode · free", supports_tools=True,
+          supports_reasoning=True, context_window=1_048_576),
+    Model("iceman-free", "opencode-cli", "Iceman Free",
+          tag="opencode · free", supports_tools=True,
+          supports_reasoning=True, context_window=262_144),
+    Model("mimo-v2.6-flash-free", "opencode-cli", "MiMo-V2.6-Flash Free",
+          tag="opencode · free", supports_tools=True,
+          supports_reasoning=True, context_window=200_000),
+    Model("nemotron-3.5-lightning-free", "opencode-cli",
+          "Nemotron 3.5 Lightning Free", tag="opencode · free",
+          supports_tools=True, supports_reasoning=True,
+          context_window=262_144),
+    Model("nemotron-3.5-super-vl-free", "opencode-cli",
+          "Nemotron 3.5 Super VL Free", tag="opencode · free",
+          supports_tools=True, supports_reasoning=True,
+          context_window=1_048_576),
+    Model("seaglass-alpha-free", "opencode-cli", "Seaglass Alpha Free",
+          tag="opencode · free", supports_tools=True,
+          supports_reasoning=True, context_window=1_048_576),
+    Model("subq-savant-1.4-free", "opencode-cli", "SubQ Savant 1.4 Free",
+          tag="opencode · free", supports_tools=True,
+          supports_reasoning=True, context_window=4_194_304),
 ]
 # Fastest route measured 2026-10-21: default to it.
 DEFAULT_MODEL_ID = "deepseek-v4.1-flash-1017"
