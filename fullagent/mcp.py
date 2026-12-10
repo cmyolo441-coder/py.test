@@ -266,11 +266,13 @@ class _MCPClient:
             # (its message may well contain "failed"/"timed out")
             raise
         except MCPError as e:
-            # A timed-out / dead connection is unusable (a late reply would
-            # stay in the pipe); drop it so the next call reconnects
-            # instead of failing forever with alive=True on a dead process.
+            # A timed-out / dead / oversize-desynced connection is
+            # unusable (a late reply would stay in the pipe); drop it so
+            # the next call reconnects instead of failing forever with
+            # alive=True on a dead process. ("exceeded" covers the
+            # oversize-line error, which desyncs the pipe just as badly.)
             if "timed out" in str(e) or "exited" in str(e) \
-                    or "failed" in str(e):
+                    or "failed" in str(e) or "exceeded" in str(e):
                 self.alive = False
             raise
         finally:
@@ -303,6 +305,17 @@ class _MCPClient:
                 continue  # stray log line on stdout; ignore
             if not isinstance(msg, dict):
                 continue
+            if msg.get("method") and "id" in msg:
+                # Server->client REQUEST (e.g. ping): answer it instead
+                # of silently discarding (a server awaiting the reply
+                # stalls until our deadline). Best-effort JSON-RPC error.
+                try:
+                    self._send({"jsonrpc": "2.0", "id": msg["id"],
+                                "error": {"code": -32601,
+                                          "message": "not supported"}})
+                except Exception:
+                    pass
+                continue
             if msg.get("id") != rid:
                 continue  # notification or unrelated response
             if "error" in msg and msg["error"] is not None:
@@ -313,8 +326,8 @@ class _MCPClient:
             return msg.get("result")
 
     # -- MCP methods -------------------------------------------------------
-    def list_tools(self) -> List[Dict[str, Any]]:
-        result = self._request("tools/list", {})
+    def list_tools(self, timeout: Optional[float] = None) -> List[Dict[str, Any]]:
+        result = self._request("tools/list", {}, timeout=timeout)
         tools = result.get("tools") if isinstance(result, dict) else None
         return [t for t in tools
                 if isinstance(t, dict) and t.get("name")] if isinstance(
@@ -346,6 +359,22 @@ def _shutdown_all() -> None:
             pass
 
 
+def _close_clients_quietly(clients) -> None:
+    """weakref.finalize callback (manager collected): close its clients
+    so transient managers (per-/mcp-call) don't leak server processes
+    forever. Receives the clients DICT (not the manager) so the
+    finalizer itself never keeps the manager alive."""
+    try:
+        vals = list(clients.values()) if isinstance(clients, dict) else []
+    except Exception:
+        return
+    for c in vals:
+        try:
+            c.close()
+        except Exception:
+            pass
+
+
 _atexit.register(_shutdown_all)
 
 class MCPManager:
@@ -364,6 +393,10 @@ class MCPManager:
         # other server, nor the TUI.
         self._connect_locks: Dict[str, threading.Lock] = {}
         _MANAGERS.add(self)
+        # No __del__ existed: a dropped manager leaked its server
+        # processes until process exit. Finalize closes them on GC.
+        self._finalizer = _weakref.finalize(
+            self, _close_clients_quietly, self._clients)
 
     def server_names(self) -> List[str]:
         return sorted(self.servers)
@@ -402,7 +435,11 @@ class MCPManager:
     def discover(self, name: str) -> List[Dict[str, Any]]:
         """Connect (short timeout) and cache this server's tool list."""
         client = self.ensure_client(name, timeout=DISCOVERY_TIMEOUT)
-        tools = client.list_tools()
+        # Thread the discovery bound through tools/list too — it used the
+        # full configured timeout (30s default, 300s cap) per server, so
+        # a server answering initialize but never tools/list hung startup
+        # for minutes, sequentially per server.
+        tools = client.list_tools(timeout=DISCOVERY_TIMEOUT)
         with self._lock:
             self._discovered[name] = tools
         return tools
@@ -553,10 +590,23 @@ def _manager_from_ui(ui: Any) -> Optional[MCPManager]:
     manager = getattr(agent, "mcp", None) if agent is not None else None
     if isinstance(manager, MCPManager):
         return manager
+    # Cache the transient manager ON the agent: creating a throwaway one
+    # per /mcp call spawned a fresh server process every time and leaked
+    # each (now also GC-finalized, but reuse is the actual fix).
+    cached = getattr(agent, "_mcp_transient_manager", None) \
+        if agent is not None else None
+    if isinstance(cached, MCPManager):
+        return cached
     try:
-        return MCPManager()
+        manager = MCPManager()
     except Exception:
         return None
+    if agent is not None:
+        try:
+            agent._mcp_transient_manager = manager
+        except Exception:
+            pass
+    return manager
 
 
 def handle_mcp(ui: Any, arg: str) -> None:

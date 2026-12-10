@@ -140,8 +140,38 @@ class Council:
                  timeout: float = 120.0) -> None:
         self.log = log
         self.speaker = speaker
-        self.timeout = timeout
+        # Sanitize: the timeout was stored and NEVER used — a hung
+        # speaker hung convene() forever. Non-finite/non-positive falls
+        # back to the default instead of disabling the bound.
+        try:
+            _t = float(timeout)
+            import math as _math
+            self.timeout = _t if (_math.isfinite(_t) and _t > 0) else 120.0
+        except (TypeError, ValueError):
+            self.timeout = 120.0
         self._verdicts_cache: tuple[int, list[dict]] | None = None
+
+    def _call_speaker(self, role: str, brief: str):
+        """speaker(role, brief) under the instance timeout (daemon
+        thread + join). Raises TimeoutError on overrun."""
+        import threading
+        box: dict = {}
+
+        def _run() -> None:
+            try:
+                box["v"] = self.speaker(role, brief)
+            except BaseException as e:  # noqa: BLE001 — reported to caller
+                box["e"] = e
+
+        t = threading.Thread(target=_run, daemon=True,
+                             name=f"council:{role}")
+        t.start()
+        t.join(self.timeout)
+        if t.is_alive():
+            raise TimeoutError(f"speaker timed out after {self.timeout:g}s")
+        if "e" in box:
+            raise box["e"]
+        return box.get("v")
 
     def convene(self, question: str) -> Verdict:
         """Run one full debate: thesis, then antithesis (serial), then the
@@ -167,7 +197,7 @@ class Council:
 
         def _speak(role: str) -> Position:
             try:
-                text = str(self.speaker(role, briefs[role])).strip()
+                text = str(self._call_speaker(role, briefs[role])).strip()
                 if not text:
                     return Position(role, ok=False, error="empty position")
                 return Position(role, text=text[:MAX_POSITION_CHARS],
@@ -210,7 +240,7 @@ class Council:
             thesis=verdict.positions["thesis"],
             antithesis=verdict.positions["antithesis"])
         try:
-            raw = str(self.speaker("synthesis", synthesis_brief))
+            raw = str(self._call_speaker("synthesis", synthesis_brief))
         except Exception as e:
             verdict.ok = False
             verdict.error = f"synthesis failed: {type(e).__name__}: {e}"

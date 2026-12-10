@@ -8,7 +8,7 @@ from typing import List, Tuple
 from .lexicon import Directive
 from .salience import score
 
-_WORD = re.compile("[a-z]{3,}")
+_WORD = re.compile(r"[^\W\d_]{3,}", re.UNICODE)  # unicode letters (was a-z)
 _STOP = frozenset(("the and for with that this what when where which how why "
                    "you your are was were will would should could can may "
                    "kya hai hain karo karna mera meri mere tum aap").split())

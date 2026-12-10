@@ -56,15 +56,22 @@ def _validate_target(host: Any, user: Any, port: Any) -> str:
     if not isinstance(host, str) or not host.strip():
         raise ValueError("host is required (non-empty string)")
     host = host.strip()
-    if any(c.isspace() for c in host):
-        raise ValueError(f"invalid host {host!r}: must not contain whitespace")
+    # "@" in host/user confuses the user@host target (ssh parses
+    # root@evil@goodhost as user="root@evil" — the LOGGED host lies);
+    # control chars (incl. NUL, which isspace() misses) crash Popen.
+    if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in host) \
+            or "@" in host:
+        raise ValueError(f"invalid host {host!r}: must not contain "
+                         "whitespace, control characters, or '@'")
     if host.startswith("-"):
         raise ValueError(f"invalid host {host!r}: must not start with '-'")
     if user is not None and user != "":
         if not isinstance(user, str):
             raise ValueError("user must be a string")
         user = user.strip()
-        if not user or any(c.isspace() for c in user) or user.startswith("-"):
+        if not user or "@" in user or user.startswith("-") \
+                or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F
+                       for c in user):
             raise ValueError(f"invalid user {user!r}")
         host = f"{user}@{host}"
     if port is not None and port != "":
@@ -121,6 +128,8 @@ def _run_ssh(host: str, user: Any, port: Any, remote_command: List[str],
     if binary is None:
         return ("ERROR: no ssh client found on PATH — "
                 "install OpenSSH to use the Ssh tools.")
+    if any("\x00" in str(c) for c in remote_command):
+        return f"[{host}] ERROR: invalid command argument (null byte)"
     argv = [binary, *_base_args(connect_timeout)]
     if port_n is not None:
         argv += ["-p", str(port_n)]

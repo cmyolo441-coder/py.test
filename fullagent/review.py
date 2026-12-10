@@ -308,6 +308,34 @@ def _git_diff(args: list[str], repo: str) -> str | None:
     return p.stdout
 
 
+def _synth_new_file_diff(rel: str, fp: Path) -> str:
+    """Synthetic unified diff presenting the file's lines as additions
+    (for untracked files, which git diff never shows)."""
+    try:
+        lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    body = "\n".join("+" + ln for ln in lines)
+    return (f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n"
+            f"--- /dev/null\n+++ b/{rel}\n"
+            f"@@ -0,0 +1,{len(lines)} @@\n{body}\n")
+
+
+def _untracked_paths(repo: str, paths=None) -> list[str]:
+    """Untracked files (optionally restricted to `paths`) via git."""
+    try:
+        p = subprocess.run(
+            ["git", "-C", repo, "ls-files", "--others",
+             "--exclude-standard", "--", *(paths or [])],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", stdin=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if p.returncode != 0:
+        return []
+    return [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
+
+
 def review_git(repo: str = ".", staged: bool = False) -> str:
     """Review uncommitted changes in *repo* (`--staged` for the index)."""
     args = ["diff", "--no-color", "--no-ext-diff"]
@@ -317,6 +345,14 @@ def review_git(repo: str = ".", staged: bool = False) -> str:
     if diff is None:
         return "error: not a git repository (or git failed)"
     if not diff.strip():
+        if not staged:
+            # Untracked files never appear in git diff — review them as
+            # new files instead of reporting "No changes to review."
+            synth = "".join(
+                _synth_new_file_diff(rel, Path(repo) / rel)
+                for rel in _untracked_paths(repo)[:50])
+            if synth.strip():
+                return format_report(review_diff(synth), "Code review")
         return "No changes to review."
     title = "Code review (staged changes)" if staged else "Code review"
     return format_report(review_diff(diff), title)
@@ -340,6 +376,12 @@ def review_files(paths: list[str], staged: bool = False) -> str:
                      ".")
     if diff is not None:
         if not diff.strip():
+            if not staged:
+                synth = "".join(
+                    _synth_new_file_diff(rel, Path(rel))
+                    for rel in _untracked_paths(".", paths))
+                if synth.strip():
+                    return format_report(review_diff(synth), "Code review")
             return "No changes to review."
         return format_report(review_diff(diff), "Code review")
 

@@ -27,9 +27,10 @@ Precedence: deny > ask > allow > default.
 modes (even bypassPermissions). "allow"/"ask" refine the mode verdict for
 listed tools only; unlisted tools are left to the mode.
 
-Tool-name matching is case-sensitive and also matches the exact string the
-user typed; names are stripped of surrounding whitespace. Entries that are
-not non-empty strings are ignored on load.
+Tool-name matching is exact, with a case-insensitive fallback (so a deny
+typed as "RUN_COMMAND" still blocks "run_command"); names are stripped of
+surrounding whitespace. Entries that are not non-empty strings are ignored
+on load.
 
 TUI integration (wired by the coordinator — do NOT import tui here):
 ``handle_permissions_rules(ui, arg)`` renders the current rules and applies
@@ -99,23 +100,33 @@ class PermissionRulesManager:
 
     # -- persistence ------------------------------------------------------
     def reload(self) -> None:
-        """Re-read the JSON file. Missing/unreadable file → empty rules."""
+        """Re-read the JSON file.
+
+        Missing file → empty rules. A file that exists but is corrupt
+        (invalid JSON / wrong shape) keeps the LAST-KNOWN-GOOD rules
+        instead of silently dropping every deny entry — corrupt
+        permissions must fail closed, not reopen blocked tools.
+        """
         with self._lock:
-            self._rules = {ALLOW: set(), ASK: set(), DENY: set()}
             try:
                 with open(self._path, "r", encoding="utf-8") as fh:
                     data = json.load(fh)
+            except FileNotFoundError:
+                self._rules = {ALLOW: set(), ASK: set(), DENY: set()}
+                return
             except (OSError, ValueError):
-                return
+                return  # keep last-known-good rules
             if not isinstance(data, dict):
-                return
+                return  # keep last-known-good rules
+            new_rules: Dict[str, set] = {ALLOW: set(), ASK: set(), DENY: set()}
             for verdict in VERDICTS:
                 entries = data.get(verdict, [])
                 if isinstance(entries, list):
-                    self._rules[verdict] = {
+                    new_rules[verdict] = {
                         str(e).strip() for e in entries
                         if isinstance(e, str) and str(e).strip()
                     }
+            self._rules = new_rules
 
     def save(self) -> None:
         """Persist current rules to the JSON file (best-effort)."""
@@ -126,14 +137,20 @@ class PermissionRulesManager:
     def _write_locked(self, data: dict) -> None:
         # Atomic replace: a crash mid-write used to truncate the file,
         # which reload() treats as "no rules" — silently dropping DENY
-        # entries and reopening tools the user had blocked.
+        # entries and reopening tools the user had blocked. The tmp file
+        # is mkstemp-created (unique name, 0600) so a pre-planted symlink
+        # at a predictable tmp path cannot redirect the write.
         try:
-            os.makedirs(os.path.dirname(self._path) or ".", exist_ok=True)
-            tmp = (f"{self._path}.{os.getpid()}."
-                   f"{threading.get_ident()}.tmp")
+            import tempfile
+            d = os.path.dirname(self._path) or "."
+            os.makedirs(d, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=d, prefix=".permissions-",
+                                       suffix=".tmp")
             try:
-                with open(tmp, "w", encoding="utf-8") as fh:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     json.dump(data, fh, ensure_ascii=False, indent=2)
+                    fh.flush()
+                    os.fsync(fh.fileno())
                 os.replace(tmp, self._path)
             except OSError:
                 try:
@@ -186,14 +203,24 @@ class PermissionRulesManager:
         back to the round-1 mode verdict / existing approval flow).
         """
         name = str(tool_name).strip()
+
+        def _match(n: str, entries) -> bool:
+            # Exact first, then case-insensitive: a deny for "RUN_COMMAND"
+            # must still block the canonical "run_command" tool (a user
+            # typing the wrong case must not silently lose the block).
+            if n in entries:
+                return True
+            low = n.lower()
+            return any(str(e).lower() == low for e in entries)
+
         with self._lock:
-            if name in self._rules[DENY]:
+            if _match(name, self._rules[DENY]):
                 return DENY
-            if name in self._rules[ASK]:
+            if _match(name, self._rules[ASK]):
                 return ASK
-            if name in self._rules[ALLOW]:
+            if _match(name, self._rules[ALLOW]):
                 return ALLOW
-        return ALLOW if name in READ_ONLY else ASK
+        return ALLOW if _match(name, READ_ONLY) else ASK
 
     def should_ask(self, tool_name: str) -> bool:
         """True when the approval flow should prompt for *tool_name*.
@@ -350,15 +377,20 @@ def _self_test() -> None:
     assert fresh.check("my_tool") == "ask"
     assert fresh.remove_rule("my_tool") is False
 
-    # 4. Bad config (invalid JSON / wrong shape) → defaults, no crash.
+    # 4. Bad config (invalid JSON / wrong shape) on RELOAD → keep the
+    # last-known-good rules (fail closed: a corrupt file must not drop
+    # deny entries and reopen blocked tools), and never crash. A FRESH
+    # manager with no last-good state falls back to defaults.
     with open(cfg, "w", encoding="utf-8") as fh:
         fh.write("{not json")
     mgr.reload()
-    assert mgr.check("run_command") == "ask"
+    assert mgr.check("run_command") == "deny"  # last-good preserved
+    assert mgr.check("delete_path") == "deny"
     with open(cfg, "w", encoding="utf-8") as fh:
         json.dump(["not", "a", "dict"], fh)
     mgr.reload()
-    assert mgr.check("run_command") == "ask"
+    assert mgr.check("run_command") == "deny"
+    assert PermissionRulesManager(path=cfg).check("run_command") == "ask"
 
     # 5. register() wiring.
     agent = FakeAgent()

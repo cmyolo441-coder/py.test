@@ -24,6 +24,17 @@ from ._foundation import get_logger
 _log = get_logger("oracle")
 
 
+def _safe_float(v, default: float = 0.0) -> float:
+    """float() that survives corrupt log values (one bad sealed event
+    must not crash analyze()/calibrate() — fold() coerces safely)."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    import math
+    return f if math.isfinite(f) else default
+
+
 class Oracle:
     """Post-run analysis + calibration + facts + constitution."""
 
@@ -53,7 +64,7 @@ class Oracle:
             if t == "tool.result" and ev.data.get("status") == "error":
                 wasted += 1
             elif t == "cost.incurred":
-                usd = float(ev.data.get("usd", 0.0))
+                usd = _safe_float(ev.data.get("usd", 0.0))
                 if ev.correlation_id:
                     cost_by_clause[ev.correlation_id] = \
                         cost_by_clause.get(ev.correlation_id, 0.0) + usd
@@ -119,8 +130,8 @@ class Oracle:
         errors: list[float] = []
         by_kind: dict[str, list[float]] = {}
         for s in samples:
-            est = float(s.get("est", 0.0))
-            actual = float(s.get("actual", 0.0))
+            est = _safe_float(s.get("est", 0.0))
+            actual = _safe_float(s.get("actual", 0.0))
             err = abs(est - actual)
             errors.append(err)
             kind = str(s.get("kind", "?"))

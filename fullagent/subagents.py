@@ -77,18 +77,40 @@ class _SubagentToolTimeout(TimeoutError):
     """A subagent tool handler exceeded TOOL_HANDLER_TIMEOUT."""
 
 
-def _call_with_timeout(fn, timeout_s: float):
+def _call_with_timeout(fn, timeout_s: float, on_abandon=None):
     """Run ``fn`` in a throwaway thread; raise _SubagentToolTimeout on
     expiry. The wedged thread is abandoned (wait=False) — same contract
     as the parent's process-tree timeouts: bounded wait beats an
-    unbounded hang."""
+    unbounded hang.
+
+    ``on_abandon`` (optional) is invoked from a waiter thread once the
+    abandoned fn ACTUALLY finishes — used to keep a per-file write lock
+    held until the zombie handler's writes have really landed, instead
+    of releasing it at timeout and letting the next writer race them.
+    The raised exception carries ``abandoned=True`` so the caller knows
+    ownership of that callback (e.g. the lock) has transferred."""
     ex = concurrent.futures.ThreadPoolExecutor(
         max_workers=1, thread_name_prefix="subtool")
+    fut = ex.submit(fn)
     try:
-        return ex.submit(fn).result(timeout=timeout_s)
+        return fut.result(timeout=timeout_s)
     except concurrent.futures.TimeoutError:
-        raise _SubagentToolTimeout(
-            f"tool call timed out after {timeout_s:.0f}s") from None
+        if on_abandon is not None:
+            def _wait_release():
+                try:
+                    fut.result()
+                except BaseException:
+                    pass
+                try:
+                    on_abandon()
+                except Exception:
+                    pass
+            threading.Thread(target=_wait_release, daemon=True,
+                             name="subtool-abandon-waiter").start()
+        exc = _SubagentToolTimeout(
+            f"tool call timed out after {timeout_s:.0f}s")
+        exc.abandoned = True  # type: ignore[attr-defined]
+        raise exc from None
     finally:
         ex.shutdown(wait=False)
 
@@ -181,11 +203,14 @@ class PathScopeRegistry:
         except ValueError:
             return False
 
-    def lock_for(self, resolved_path: str) -> threading.RLock:
+    def lock_for(self, resolved_path: str) -> threading.Lock:
+        # Plain Lock (not RLock): an abandoned timed-out handler's lock
+        # is released by a WAITER thread on its completion — RLock
+        # release from a non-owner thread raises RuntimeError.
         with self._guard:
             lock = self._file_locks.get(resolved_path)
             if lock is None:
-                lock = threading.RLock()
+                lock = threading.Lock()
                 self._file_locks[resolved_path] = lock
             return lock
 
@@ -214,7 +239,8 @@ class PathScopeRegistry:
             key = str(resolved)
             if key not in paths:
                 paths.append(key)
-            if raw.endswith(("/", "\\")) or (resolved.exists() and resolved.is_dir()):
+            if (raw.endswith(("/", "\\")) or not resolved.exists()
+                    or resolved.is_dir()):
                 if key not in dirs:
                     dirs.append(key)
         return tuple(paths), tuple(dirs)
@@ -394,6 +420,13 @@ class ParallelSubagents:
         self._session_id = str(getattr(log, "session", "") or "")
         self._lock = threading.RLock()
         self._workers: dict[str, Subagent] = {}
+        # Workers whose futures outlived a reset/shutdown drain timeout:
+        # still executing (and still able to write) even though the
+        # session view was cleared. Retained here — and consulted by
+        # spawn_many's scope/capacity checks — until their futures
+        # actually complete, so a new session cannot spawn an overlapping
+        # writer against a zombie from the old one.
+        self._zombies: dict[str, Subagent] = {}
         self._order: list[str] = []
         self._futures: dict[str, concurrent.futures.Future] = {}
         self._done_events: dict[str, threading.Event] = {}
@@ -439,10 +472,32 @@ class ParallelSubagents:
                 pass
 
     def scale_workers(self, new_max_workers: int) -> int:
-        """Dynamically adjust max_workers for future batches."""
+        """Dynamically adjust max_workers for future batches.
+
+        Actually swaps the pool: assigning self.max_workers alone (the old
+        behavior) never resized the ThreadPoolExecutor created in
+        __init__, so concurrency stayed at the initial size while
+        telemetry reported the new one. The old pool is shut down with
+        wait=False — already-queued futures still drain, and new
+        submissions go to the new pool. A submission racing the swap
+        against the old pool surfaces as the stranded-worker path in
+        spawn_many, which fails those workers cleanly."""
         val = max(1, min(MAX_WORKERS_CAP, int(new_max_workers)))
         with self._lock:
+            if val == self.max_workers and self._pool is not None:
+                return val
+            old_pool = self._pool
             self.max_workers = val
+            if not self._closed:
+                self._pool = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=val,
+                    thread_name_prefix="fullagent:subagent",
+                )
+        if old_pool is not None:
+            try:
+                old_pool.shutdown(wait=False)
+            except Exception:
+                pass
         return val
 
     # -- validation and scope isolation -------------------------------------
@@ -788,13 +843,15 @@ class ParallelSubagents:
 
             active = sum(
                 w.state in ACTIVE_STATES for w in self._workers.values()
-            )
+            ) + len(self._zombies)
             if active + len(prepared) > self.max_active:
                 raise SubagentError(
                     f"capacity is {self.max_active}; {active} active and "
                     f"{len(prepared)} requested"
                 )
             for item in prepared:
+                # _workers (state-gated) AND _zombies (still executing
+                # after a session reset — unconditional).
                 for existing in self._workers.values():
                     if existing.state in ACTIVE_STATES and self._scope_overlap(
                         existing,
@@ -804,6 +861,17 @@ class ParallelSubagents:
                         raise SubagentError(
                             f"write_scope conflicts with active subagent "
                             f"{existing.id}"
+                        )
+                for existing in self._zombies.values():
+                    if self._scope_overlap(
+                        existing,
+                        item["write_scope"],
+                        item["write_directories"],
+                    ):
+                        raise SubagentError(
+                            f"write_scope conflicts with still-running "
+                            f"subagent {existing.id} from a previous "
+                            "session (draining)"
                         )
             self._prune(len(prepared))
             created: list[Subagent] = []
@@ -862,25 +930,46 @@ class ParallelSubagents:
                 self._batch_members[batch_id].append(aid)
                 created.append(worker)
 
-            for worker in created:
-                ev = self._emit(
-                    "subagent.spawn",
-                    {
-                        "id": worker.id,
-                        "name": worker.name,
-                        "batch_id": batch_id,
-                        "role": worker.role,
-                        "task": worker.task[:500],
-                        "model": worker.model_id,
-                        "write_scope": list(worker.write_scope),
-                        "priority": worker.priority,
-                        "wave": worker.wave,
-                        "depends_on": list(worker.depends_on),
-                        "parallel_batch": [x.id for x in created],
-                    },
-                    worker,
-                )
-                worker.spawn_event_id = str(getattr(ev, "id", "") or "")
+            try:
+                for worker in created:
+                    ev = self._emit(
+                        "subagent.spawn",
+                        {
+                            "id": worker.id,
+                            "name": worker.name,
+                            "batch_id": batch_id,
+                            "role": worker.role,
+                            "task": worker.task[:500],
+                            "model": worker.model_id,
+                            "write_scope": list(worker.write_scope),
+                            "priority": worker.priority,
+                            "wave": worker.wave,
+                            "depends_on": list(worker.depends_on),
+                            "parallel_batch": [x.id for x in created],
+                        },
+                        worker,
+                    )
+                    worker.spawn_event_id = str(getattr(ev, "id", "") or "")
+            except Exception as exc:
+                # An event-log append failure (disk full) used to escape
+                # with workers created but never submitted — stuck
+                # "queued" forever, done-events never set. Settle every
+                # created worker terminally (best-effort done emits) and
+                # surface a clean SubagentError instead.
+                for worker in created:
+                    worker.state = "error"
+                    worker.error = f"could not spawn worker: {exc}"
+                    worker.finished_at = time.time()
+                    done_ev = self._done_events.get(worker.id)
+                    if done_ev is not None:
+                        done_ev.set()
+                    try:
+                        self._emit("subagent.done", worker.to_dict(), worker)
+                    except Exception:
+                        pass
+                raise SubagentError(
+                    f"could not spawn {len(created)} worker(s): {exc}"
+                ) from exc
 
             dispatch_order = sorted(
                 created, key=lambda w: (w.wave, -w.priority, w.id)
@@ -1072,9 +1161,14 @@ class ParallelSubagents:
             return "No retained subagents in that batch."
         ids = [worker.id for worker in workers]
         states = self.wait(ids, timeout=timeout, should_cancel=should_cancel)
-        reports = [self.format_worker(worker) for worker in workers]
-        self.mark_delivered(
-            [w.id for w in workers if w.state in TERMINAL_STATES])
+        # Format + mark under ONE lock hold: formatting first and marking
+        # in a separate acquisition could mark a worker delivered whose
+        # formatted report (taken moments earlier) still says "running" —
+        # and auto-delivery would then never re-send the real report.
+        with self._lock:
+            reports = [self.format_worker(worker) for worker in workers]
+            self.mark_delivered(
+                [w.id for w in workers if w.state in TERMINAL_STATES])
         still_active = [
             aid for aid, state in states.items() if state in ACTIVE_STATES
         ]
@@ -1180,6 +1274,26 @@ class ParallelSubagents:
                 for aid in ids
             }
 
+    def _clear_zombie(self, worker_id: str) -> None:
+        with self._lock:
+            self._zombies.pop(worker_id, None)
+
+    def _register_undrained_zombies(self) -> None:
+        """Retain workers whose futures are still running after a drain
+        timeout, clearing each automatically when its future completes."""
+        with self._lock:
+            pending = [
+                (wid, fut) for wid, fut in self._futures.items()
+                if not fut.done()
+            ]
+            for wid, fut in pending:
+                worker = self._workers.get(wid)
+                if worker is not None:
+                    self._zombies[wid] = worker
+        for wid, fut in pending:
+            fut.add_done_callback(
+                lambda _f, wid=wid: self._clear_zombie(wid))
+
     def reset_session(self, session_id: str) -> None:
         """Cancel outgoing-session work, then discard its task view."""
         next_session = str(session_id or "")
@@ -1202,6 +1316,10 @@ class ParallelSubagents:
                 futures = list(self._futures.values())
             if futures:
                 concurrent.futures.wait(futures, timeout=DRAIN_TIMEOUT)
+            # Futures that outlived the drain keep running (and may yet
+            # write) — retain them as zombies instead of discarding
+            # their tracking while they are still alive.
+            self._register_undrained_zombies()
             with self._lock:
                 self._workers.clear()
                 self._order.clear()
@@ -1342,8 +1460,19 @@ class ParallelSubagents:
                 n=2,
             )
         )
-        added = sum(1 for l in u_lines if l.startswith("+") and not l.startswith("+++"))
-        removed = sum(1 for l in u_lines if l.startswith("-") and not l.startswith("---"))
+        # Positional header skip (first two lines), NOT prefix checks: a
+        # removed line "--flag" renders as "---flag" and an added "++new"
+        # as "+++new" — prefix counting excluded both, undercounting to 0.
+        added = removed = 0
+        for i, l in enumerate(u_lines):
+            if i < 2 and (l.startswith("---") or l.startswith("+++")):
+                continue
+            if l.startswith("@@"):
+                continue
+            if l.startswith("+"):
+                added += 1
+            elif l.startswith("-"):
+                removed += 1
         with self._lock:
             worker.lines_added += added
             worker.lines_removed += removed
@@ -1364,6 +1493,7 @@ class ParallelSubagents:
             return "ERROR: " + why
 
         lock = None
+        lock_transferred = False
         resolved_file: Path | None = None
         if name in WRITE_TOOLS and isinstance(args.get("path"), str):
             cand = Path(args["path"]).expanduser()
@@ -1372,6 +1502,7 @@ class ParallelSubagents:
             lock = self._scope_registry.lock_for(str(resolved_file))
 
         def _call() -> str:
+            nonlocal lock_transferred
             before_text = ""
             if resolved_file is not None and name in ("write_file", "edit_file"):
                 try:
@@ -1384,31 +1515,52 @@ class ParallelSubagents:
             try:
                 try:
                     parameters = inspect.signature(tool.handler).parameters
-                    accepts_cancel = "should_cancel" in parameters or any(
-                        p.kind is inspect.Parameter.VAR_KEYWORD
-                        for p in parameters.values()
-                    )
+                    # ONLY an explicit should_cancel parameter counts. A
+                    # VAR_KEYWORD (**kwargs) handler is usually a generic
+                    # forwarding wrapper (editbackup/readguard) that passes
+                    # **kwargs straight to a handler which does NOT accept
+                    # should_cancel — injecting it there made every writer
+                    # subagent's write fail with TypeError in production.
+                    accepts_cancel = "should_cancel" in parameters
                 except (TypeError, ValueError):
                     accepts_cancel = False
+                _on_abandon = lock.release if lock is not None else None
                 if accepts_cancel:
                     out = _call_with_timeout(
                         lambda: tool.handler(
                             **args, should_cancel=worker.stop_event.is_set),
-                        TOOL_HANDLER_TIMEOUT)
+                        TOOL_HANDLER_TIMEOUT, on_abandon=_on_abandon)
                 else:
                     out = _call_with_timeout(
-                        lambda: tool.handler(**args), TOOL_HANDLER_TIMEOUT)
+                        lambda: tool.handler(**args), TOOL_HANDLER_TIMEOUT,
+                        on_abandon=_on_abandon)
                 if not isinstance(out, str):
                     out = "" if out is None else str(out)
             except TurnCancelled:
                 raise
             except _SubagentToolTimeout as exc:
+                if getattr(exc, "abandoned", False) and lock is not None:
+                    # The waiter thread will release the file lock when
+                    # the abandoned handler actually finishes — the
+                    # outer finally must NOT release it (double release)
+                    # nor let the next writer in ahead of the zombie.
+                    lock_transferred = True
                 out = f"ERROR: {exc}"
             except Exception as exc:
                 out = f"ERROR: {type(exc).__name__}: {exc}"
 
+            # preview_only calls must not count as writes. (The string
+            # "false" is truthy, hence the explicit coercion.)
+            _pv = args.get("preview_only", False)
+            _is_preview = (
+                _pv is True
+                or (isinstance(_pv, str)
+                    and _pv.strip().lower() in ("1", "true", "yes", "on"))
+                or out.startswith("PREVIEW")
+            )
             if (
                 name in WRITE_TOOLS
+                and not _is_preview
                 and not out.startswith("ERROR:")
                 and self.after_write is not None
             ):
@@ -1421,7 +1573,8 @@ class ParallelSubagents:
                         "\nWARNING: post-write verification "
                         f"failed ({type(exc).__name__}: {exc})"
                     )
-            if name in WRITE_TOOLS and not out.startswith("ERROR:"):
+            if (name in WRITE_TOOLS and not _is_preview
+                    and not out.startswith("ERROR:")):
                 path = args.get("path")
                 if isinstance(path, str) and path:
                     with self._lock:
@@ -1442,8 +1595,12 @@ class ParallelSubagents:
             return out
 
         if lock is not None:
-            with lock:
+            lock.acquire()
+            try:
                 return _call()
+            finally:
+                if not lock_transferred:
+                    lock.release()
         return _call()
 
     def _execute_step_calls(
@@ -2050,6 +2207,7 @@ class ParallelSubagents:
             self._emit("subagent.cancelled", data, worker)
         if draining:
             concurrent.futures.wait(draining, timeout=DRAIN_TIMEOUT)
+        self._register_undrained_zombies()
         self._pool.shutdown(wait=False, cancel_futures=True)
 
 

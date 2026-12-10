@@ -53,7 +53,28 @@ def _canonical(obj: Any) -> str:
 
 
 def _hash(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return hashlib.sha256(
+        text.encode("utf-8", "replace")).hexdigest()
+
+
+def _clean_surrogates(obj: Any) -> Any:
+    """Recursively replace lone surrogates (provider JSON ``\\ud800``
+    escapes produce them) with '?' and rebuild containers — the rebuild
+    also severs aliasing between the caller's dict and the sealed event.
+    Without this, append raised UnicodeEncodeError mid-seal (hashing and
+    the strict-UTF8 file write both choke on surrogates)."""
+    if isinstance(obj, str):
+        if any(0xD800 <= ord(c) <= 0xDFFF for c in obj):
+            return obj.encode("utf-8", "replace").decode("utf-8")
+        return obj
+    if isinstance(obj, dict):
+        return {_clean_surrogates(k): _clean_surrogates(v)
+                for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_clean_surrogates(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_clean_surrogates(v) for v in obj)
+    return obj
 
 
 @dataclass(frozen=True, slots=True)
@@ -454,7 +475,7 @@ class EventLog:
         tail: deque[Event] = deque(maxlen=max_e) if max_e is not None \
             else deque()
         head_evs: dict[str, Event] = {}
-        with self.path.open("r", encoding="utf-8") as f:
+        with self.path.open("r", encoding="utf-8", errors="replace") as f:
             for line in f:
                 self._ingest_line(line, tail, head_evs)
         if max_e is not None:
@@ -509,7 +530,16 @@ class EventLog:
                 try:
                     text = s.decode("utf-8")
                 except UnicodeDecodeError:
-                    continue  # original: UnicodeDecodeError is a ValueError
+                    # Corrupt non-blank line inside the window: the offset
+                    # counted it toward max_e but ingest skips it, so the
+                    # retained window would silently SHRINK below max_e
+                    # (slow path backfills). Fall back to the slow path,
+                    # which rebuilds _heads/_next_seq exactly.
+                    return False
+                try:
+                    Event.from_dict(json.loads(text))
+                except (ValueError, KeyError, TypeError):
+                    return False  # same corrupt-tail backfill reasoning
                 self._ingest_line(text, tail, head_evs)
             if self._next_seq == 0:
                 # No valid event in the tail (e.g. a torn tail longer than
@@ -713,11 +743,11 @@ class EventLog:
             # _raw instead of letting a malformed emitter poison the
             # log for every consumer.
             data = {"_raw": data}
+        data = _clean_surrogates(data)
         with self._lock:
             br = branch or self.branch
             parent_id = self._heads.get(br)
             seq = self._next_seq
-            self._next_seq += 1
             ts = time.time()
             sess = session if session is not None else self.session
             # default causation: the branch's current head caused this event
@@ -731,8 +761,11 @@ class EventLog:
                        correlation_id=correlation_id, provenance=provenance)
             # persist FIRST — if serialization or the write fails, the
             # in-memory log must not advance (it would diverge from disk
-            # and burn a seq / move a head for an event that never landed)
+            # and burn a seq / move a head for an event that never landed).
+            # _next_seq commits only AFTER the persist succeeds (it used
+            # to increment before, burning a seq on every failed append).
             self._persist(ev)
+            self._next_seq = seq + 1
             self._events.append(ev)
             self._by_id[eid] = ev
             self._heads[br] = eid
@@ -884,7 +917,7 @@ class EventLog:
         if ev is not None:
             return ev
         try:
-            f = self.path.open("r", encoding="utf-8")
+            f = self.path.open("r", encoding="utf-8", errors="replace")
         except OSError:
             return None
         with f:
@@ -910,6 +943,32 @@ class EventLog:
         """
         return self._find_in_archive(event_id)
 
+    def iter_all_events(self):
+        """Yield EVERY persisted event from the archive file, in order.
+
+        The JSONL archive is the complete history (appends persist
+        before entering RAM), so this reaches sessions/dead-ends/
+        snapshots older than the RAM retention window that events()
+        cannot see. Corrupt lines are skipped (errors="replace" +
+        per-line parse guard). Falls back to the RAM window when the
+        archive cannot be opened. Linear scan — for session switches,
+        undo lookups, and other non-hot paths.
+        """
+        try:
+            fh = self.path.open("r", encoding="utf-8", errors="replace")
+        except OSError:
+            yield from self.events()
+            return
+        with fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    yield Event.from_dict(json.loads(line))
+                except (ValueError, KeyError, TypeError):
+                    continue
+
     def _load_archived_base(self, branch: str,
                             target_seq: int) -> Event | None:
         """Deep-rewind support: materialise the newest archived event on
@@ -923,7 +982,7 @@ class EventLog:
         best_d: dict | None = None
         best_s = -1
         try:
-            f = self.path.open("r", encoding="utf-8")
+            f = self.path.open("r", encoding="utf-8", errors="replace")
         except OSError:
             return None
         with f:
@@ -1075,16 +1134,21 @@ class EventLog:
 
     def head(self, branch: str | None = None) -> int:
         """Seq of the branch's head event (-1 for an empty branch)."""
-        head_id = self._heads.get(branch or self.branch)
-        ev = self._by_id.get(head_id) if head_id else None
-        return ev.seq if ev else -1
+        with self._lock:
+            head_id = self._heads.get(branch or self.branch)
+            ev = self._by_id.get(head_id) if head_id else None
+            return ev.seq if ev else -1
 
     def branches(self) -> list[str]:
-        return sorted(self._heads.keys())
+        # Under the lock: sorted() over a dict another thread mutates
+        # (fork/rewind inserting a branch) raised RuntimeError.
+        with self._lock:
+            return sorted(self._heads.keys())
 
     def get(self, event_id: str) -> Event | None:
         """An event by id, from memory only (see get_archived())."""
-        return self._by_id.get(event_id)
+        with self._lock:
+            return self._by_id.get(event_id)
 
     def __len__(self) -> int:
         """Events currently in RAM (the retention window)."""
@@ -1164,8 +1228,9 @@ class EventLog:
             return new_name
 
     def checkout(self, branch: str) -> None:
-        if branch in self._heads:
-            self.branch = branch
+        with self._lock:
+            if branch in self._heads:
+                self.branch = branch
 
     # -- integrity ---------------------------------------------------------
 
@@ -1214,12 +1279,14 @@ class EventLog:
         instruction that started it.
         """
         chain: list[Event] = []
-        cur = self._by_id.get(event_id)
-        seen: set[str] = set()
-        while cur and cur.id not in seen and len(chain) < limit:
-            seen.add(cur.id)
-            chain.append(cur)
-            cur = self._by_id.get(cur.causation_id) if cur.causation_id else None
+        with self._lock:
+            cur = self._by_id.get(event_id)
+            seen: set[str] = set()
+            while cur and cur.id not in seen and len(chain) < limit:
+                seen.add(cur.id)
+                chain.append(cur)
+                cur = self._by_id.get(cur.causation_id) \
+                    if cur.causation_id else None
         return chain
 
 
@@ -1317,8 +1384,10 @@ def _fold_apply(st: State, ev: Event) -> None:
         st.goal_done.append(d.get("clause", ""))
     elif t == "autonomy.changed":
         try:
+            # int(inf) raises OverflowError (not caught before — one such
+            # corrupt event crashed EVERY fold thereafter)
             st.autonomy = int(d.get("level", st.autonomy))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             pass
     elif t in ADVANCED_EVENT_TYPES:
         st.advanced_events.append({"type": t, **d})
@@ -1337,7 +1406,7 @@ def _fold_apply(st: State, ev: Event) -> None:
     elif t in ("spec.prefetch", "spec.hit", "spec.miss", "spec.evict"):
         st.spec_events.append({"type": t, **d})
     elif t in ("daemon.mission", "daemon.checkpoint", "daemon.tick",
-               "daemon.wake", "daemon.done"):
+               "daemon.attempt", "daemon.wake", "daemon.done"):
         st.daemon_events.append({"type": t, **d})
     elif t in ("heal.captured", "heal.hypothesis", "heal.patch",
                "heal.retry", "heal.lesson"):
@@ -1392,9 +1461,13 @@ def _fold_apply(st: State, ev: Event) -> None:
         st.snapshots.append(d)
     elif t == "plan.node":
         node = dict(d)
-        st.nodes[node.get("id", "")] = node
+        # Node id as dict key must be hashable: a corrupt/hand-edited
+        # event with a list id raised TypeError out of every fold.
+        _nid = node.get("id", "")
+        st.nodes[_nid if isinstance(_nid, str) else str(_nid)] = node
     elif t == "plan.node.status":
-        node = st.nodes.get(d.get("id", ""))
+        _nid = d.get("id", "")
+        node = st.nodes.get(_nid if isinstance(_nid, str) else str(_nid))
         if node is not None:
             node["status"] = d.get("status", node.get("status"))
             if "attempts" in d:
@@ -1490,8 +1563,18 @@ def _fold_cached(log: EventLog, br: str) -> State:
             if cur == cached_id:
                 chained = True
         if chained:
+            # Per-event cache commit: advance the cached head after EACH
+            # successfully applied event. Applying the whole batch in
+            # place before updating the cache meant a malformed event
+            # midway left earlier batch events applied to the CACHED
+            # state — every retry re-applied them (cost doubled per fold
+            # attempt on a poisoned log). Committing per event keeps the
+            # cache head honest (retry resumes AT the poison event) and
+            # preserves the State object's identity, which downstream
+            # caches key on.
             for ev in reversed(new_evs):
                 _fold_apply(st, ev)
+                log._fold_cache[br] = (ev.id, st)
             log._fold_cache[br] = (head_id, st)
             _bound_fold_lists(log, br, st, len(new_evs))
             return st

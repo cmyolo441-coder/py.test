@@ -31,7 +31,7 @@ from ._foundation import get_logger
 _log = get_logger("semantic")
 
 DIM = 256          # feature-hash width — plenty for a session corpus
-_TOKEN_RE = re.compile(r"[a-z0-9_]+")
+_TOKEN_RE = re.compile(r"[^\W]+", re.UNICODE)  # unicode-aware (was ASCII)
 _STOP = frozenset("a an the and or of to in for is are was were be been "
                   "this that with on at by from as it its".split())
 

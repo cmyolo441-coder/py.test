@@ -66,16 +66,30 @@ def reprobe_tools() -> dict[str, str]:
 
 
 def _lockfile_hash(cwd: Path) -> str | None:
-    """Hash the resolved dependency tree if a lockfile exists."""
+    """Hash ALL present lockfiles (streamed): hashing only the first
+    found meant a change to requirements.txt was invisible whenever
+    uv.lock also existed — drift() returned None for a real change."""
+    h = hashlib.sha256()
+    found = False
     for name in ("uv.lock", "poetry.lock", "requirements.txt",
                  "Pipfile.lock", "package-lock.json"):
         p = cwd / name
-        if p.is_file():
-            try:
-                return hashlib.sha256(p.read_bytes()).hexdigest()[:16]
-            except OSError:
-                return None
-    return None
+        if not p.is_file():
+            continue
+        try:
+            h.update(name.encode("utf-8"))
+            h.update(b"\0")
+            with open(p, "rb") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            h.update(b"\0")
+            found = True
+        except OSError:
+            continue
+    return h.hexdigest()[:16] if found else None
 
 
 def _utf8_safe(text: str) -> str:

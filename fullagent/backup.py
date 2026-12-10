@@ -51,13 +51,19 @@ EXCLUDE_DIRS = {"backups", "logs"}
 # ---------------------------------------------------------------------------
 
 def _app_dir() -> Path:
-    """Resolve the app dir at call time (not import time).
+    """Resolve the app dir the same way the rest of the app does.
 
-    This lets ``$FULLAGENT_HOME`` be changed between calls (the self-test
-    points it at a temp dir) and always reflects the current environment.
+    With $FULLAGENT_HOME set, re-probe for a writable dir (the self-test
+    points it at a temp dir between calls). Without it, use config.APP_DIR
+    — the dir verified writable at import. Re-picking unconditionally used
+    to diverge from APP_DIR after a mid-process env change, so backups
+    could capture a different tree than the live app was writing to.
     """
+    import os
     from . import config
-    return config._pick_app_dir()
+    if os.environ.get("FULLAGENT_HOME"):
+        return config._pick_app_dir()
+    return config.APP_DIR
 
 
 def _backups_dir(app_dir: Optional[Path] = None) -> Path:

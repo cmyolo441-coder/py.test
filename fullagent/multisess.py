@@ -78,6 +78,7 @@ def load_meta() -> dict[str, Any]:
 
 def save_meta(meta: dict[str, Any]) -> bool:
     """Atomic best-effort write of the metadata file."""
+    tmp = None
     try:
         dest = meta_path()
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -85,11 +86,20 @@ def save_meta(meta: dict[str, Any]) -> bool:
             "w", dir=str(dest.parent), suffix=".tmp", delete=False,
             encoding="utf-8",
         ) as fh:
-            json.dump(meta, fh, indent=1, ensure_ascii=False)
             tmp = fh.name
+            json.dump(meta, fh, indent=1, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, dest)
+        tmp = None
         return True
     except (OSError, ValueError, TypeError):
+        # Serialization failure used to leak the temp file per failed save.
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         return False
 
 
@@ -155,9 +165,16 @@ def messages_for_session(log: Any, sid: str) -> list[dict[str, Any]]:
     """
     msgs: list[dict[str, Any]] = []
     try:
-        events = log.events()  # shared cached chain — read-only, never mutate
+        # Archive-backed scan: the RAM window (newest ~2000 events) cannot
+        # see older sessions at all — switching to one used to install an
+        # EMPTY history. iter_all_events streams the full JSONL archive.
+        _iter = getattr(log, "iter_all_events", None)
+        events = list(_iter()) if callable(_iter) else log.events()
     except Exception:
-        return msgs
+        try:
+            events = log.events()
+        except Exception:
+            return msgs
     for ev in events:
         try:
             if getattr(ev, "session", "") != sid:
@@ -200,11 +217,28 @@ def _reseat_todos(agent: Any, sid: str) -> None:
     """Point the agent's todo state at the new session's todo file."""
     try:
         from . import todos as _todos
-        mgr = _todos.TodoManager(sid)
+        mgr = _todos._get_manager(sid)
         agent.todo_manager = mgr
         # keep the module-level helpers (todo panel) in sync too
         with _todos._manager_lock:
             _todos._manager = mgr
+    except Exception:
+        pass
+
+
+def _reseat_trackers(agent: Any, sid: str) -> None:
+    """Point session-scoped trackers (cost, checkpoints) at the new
+    session. They were fixed at register() time to the FIRST session:
+    after a switch, costs/checkpoint state kept landing in the previous
+    session's files."""
+    try:
+        from . import costtrack as _costtrack
+        _costtrack.reseat_for_session(agent, sid)
+    except Exception:
+        pass
+    try:
+        from . import checkpoints as _checkpoints
+        _checkpoints.reseat_for_session(agent, sid)
     except Exception:
         pass
 
@@ -280,6 +314,7 @@ def create_session(agent: Any, name: str = "") -> str:
     except Exception:
         pass
     _reseat_todos(agent, sid)
+    _reseat_trackers(agent, sid)
     return sid
 
 
@@ -315,7 +350,22 @@ def switch_session(agent: Any, sid: str) -> str:
     # NEVER corrupt the outgoing session: snapshot it before touching it.
     _snapshot_current(agent)
 
-    msgs = messages_for_session(agent.log, full)
+    # Prefer the per-session JSON snapshot: it preserves tool_calls, tool
+    # results and reasoning that the text-only event fold discards
+    # (resume corruption: the model lost file reads/tool outputs and
+    # pairing context). Fall back to the archive-backed event fold.
+    msgs: list[dict[str, Any]] | None = None
+    try:
+        from . import sessions as _sessions_mod
+        _data = _sessions_mod.load(full)
+        if _data and isinstance(_data.get("messages"), list) \
+                and _data["messages"]:
+            msgs = [dict(m) for m in _data["messages"]
+                    if isinstance(m, dict)]
+    except Exception:
+        msgs = None
+    if not msgs:
+        msgs = messages_for_session(agent.log, full)
 
     agent.session_id = full
     try:
@@ -325,6 +375,20 @@ def switch_session(agent: Any, sid: str) -> str:
     agent.messages = []
     _reseat(agent)          # sealed system prompt back at position 0
     agent.messages.extend(msgs)
+    # Pairing/dedupe repair on the reconstructed history (same hygiene
+    # as sessions.resume_into) so a snapshot saved or edited mid-turn
+    # cannot wedge the next request.
+    try:
+        from .client import dedupe_reasoning_fields
+        dedupe_reasoning_fields(agent.messages)
+    except Exception:
+        pass
+    try:
+        _repair = getattr(agent, "_repair_message_pairing", None)
+        if callable(_repair):
+            _repair("sealed — session switch pairing repair")
+    except Exception:
+        pass
     if hasattr(agent, "turns"):
         try:
             agent.turns = []
@@ -336,6 +400,7 @@ def switch_session(agent: Any, sid: str) -> str:
     except Exception:
         pass
     _reseat_todos(agent, full)
+    _reseat_trackers(agent, full)
     with _meta_lock:
         meta = load_meta()
         _record(meta, full)
@@ -352,9 +417,13 @@ def _session_stats(log: Any) -> dict[str, tuple[int, str]]:
     and every session ever created."""
     stats: dict[str, list] = {}
     try:
-        events = log.events()
+        _iter = getattr(log, "iter_all_events", None)
+        events = list(_iter()) if callable(_iter) else log.events()
     except Exception:
-        return {}
+        try:
+            events = log.events()
+        except Exception:
+            return {}
     for ev in events:
         try:
             etype = getattr(ev, "type", "")

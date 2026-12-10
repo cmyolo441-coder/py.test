@@ -76,6 +76,65 @@ class KnowledgeFabric:
         # to scan the whole fact list per call — O(n) that hurt once the
         # fabric grew past a few thousand facts.
         self._sp_index: dict[tuple[str, str], list[Fact]] = {}
+        # Rehydrate from the sealed log: previously every restart started
+        # with an EMPTY fabric despite fabric.assert events persisting.
+        try:
+            self._rehydrate()
+        except Exception:
+            pass  # a corrupt tail must never brick construction
+
+    def _rehydrate(self) -> None:
+        """Replay fabric.assert/retract events from the retained log
+        window into facts+index (no re-appending)."""
+        import math
+        try:
+            evs = self.log.events()
+        except Exception:
+            return
+        for e in sorted(evs, key=lambda ev: getattr(ev, "seq", 0)):
+            d = e.data if isinstance(e.data, dict) else {}
+            if e.type == "fabric.assert":
+                try:
+                    vf = float(d.get("valid_from"))
+                    vt_raw = d.get("valid_to")
+                    vt = _INFINITY if vt_raw is None else float(vt_raw)
+                    conf = float(d.get("confidence", 1.0))
+                except (TypeError, ValueError):
+                    continue
+                if not (math.isfinite(vf)
+                        and (vt == _INFINITY or math.isfinite(vt))):
+                    continue
+                if not math.isfinite(conf):
+                    conf = 1.0
+                fact = Fact(subject=str(d.get("s", "")),
+                            predicate=str(d.get("p", "")),
+                            obj=str(d.get("o", "")),
+                            valid_from=vf, valid_to=vt,
+                            txn_time=float(d.get("txn", 0) or 0)
+                            if isinstance(d.get("txn", 0), (int, float))
+                            else 0.0,
+                            confidence=conf)
+                if not (fact.subject and fact.predicate and fact.obj):
+                    continue
+                self.facts.append(fact)
+                self._sp_index.setdefault(
+                    (fact.subject, fact.predicate), []).append(fact)
+            elif e.type == "fabric.retract":
+                rd = d.get("retracted") or {}
+                if not isinstance(rd, dict):
+                    continue
+                for f in self._sp_index.get(
+                        (str(rd.get("s", "")), str(rd.get("p", ""))), ()):
+                    if f.obj == str(rd.get("o", "")) \
+                            and f.valid_from == rd.get("valid_from"):
+                        vt_raw = rd.get("valid_to")
+                        if vt_raw is not None:
+                            try:
+                                f.valid_to = float(vt_raw)
+                            except (TypeError, ValueError):
+                                pass
+                        if d.get("by"):
+                            f.superseded_by = str(d["by"])
 
     # -- writes -----------------------------------------------------------------
 
@@ -101,14 +160,20 @@ class KnowledgeFabric:
             except (TypeError, ValueError):
                 raise ValueError(f"valid_from must be a number, got "
                                  f"{valid_from!r}") from None
-            if start != start:          # NaN never compares as live
-                raise ValueError("valid_from must not be NaN")
+            import math
+            if not math.isfinite(start) or not (0 <= start <= 253402300799):
+                # inf/NaN/huge poisoned every later localtime() in
+                # history() with OverflowError; NaN never compares live.
+                raise ValueError("valid_from must be a finite timestamp")
         # history() formats confidence with %.2f: a non-numeric
         # confidence (e.g. "high" from a caller) was stored verbatim
         # and crashed history() later with ValueError. Coerce here,
         # at the single write path, instead of at every read.
         try:
             confidence = float(confidence)
+            import math
+            if not math.isfinite(confidence):
+                confidence = 1.0
         except (TypeError, ValueError):
             confidence = 1.0
         fact = Fact(subject=subject, predicate=predicate, obj=obj,

@@ -25,7 +25,9 @@ from typing import Any, List, Tuple
 
 # @<path> token, e.g. @src/main.py, @./notes.md, @~/todo.txt
 # (?<!\w): the "@" of an e-mail address (bob@example.com) is not a mention
-_MENTION_RE = re.compile(r"(?<!\w)@([\w./-][\w./~+-]*)")
+# (the first-char class must include ~ or the documented @~/todo.txt
+# form never matches).
+_MENTION_RE = re.compile(r"(?<!\w)@([\w./~-][\w./~+-]*)")
 
 _QUOTES = "'\"`"
 
@@ -73,10 +75,18 @@ def extract_mentions(text: str, cwd: str = ".") -> List[str]:
                 token = trimmed
         _add(token)
 
-    # 2. bare tokens that are existing files
+    # 2. bare tokens that are existing files — RELATIVE cwd files only.
+    # Absolute/home/traversal bare tokens require an explicit @:
+    # merely MENTIONING "is secret.txt safe?" or typing /etc/passwd in
+    # prose must not silently attach file contents to the model context.
     for token in (text or "").split():
         if token.startswith("@"):
             continue  # already handled by the @-pass above
+        bare = token.strip().strip(_QUOTES)
+        if not bare or os.path.isabs(bare) or bare.startswith("~"):
+            continue
+        if ".." in bare.replace("\\", "/").split("/"):
+            continue
         path = _candidate_path(token, cwd)
         if path is not None:
             _add(path)
@@ -105,21 +115,24 @@ def read_attachments(paths: List[str], cwd: str = ".") -> str:
             # (@/dev/zero) reports size 0 and read() never ends
             if not os.path.isfile(full):
                 raise OSError("not a regular file")
-            size = os.path.getsize(full)
         except OSError:
             parts.append(header + "[skipped: unreadable]\n")
             continue
-        if size > MAX_FILE_BYTES:
-            parts.append(header + "[skipped: too large]\n")
-            continue
-        if total + size > MAX_TOTAL_BYTES:
-            parts.append(header + "[skipped: total cap]\n")
-            continue
+        # Read through the OPEN fd bounded at cap+1, accounting by the
+        # ACTUAL bytes read: the old getsize()-then-read() raced a
+        # growing file (300KB emitted past the 50KB cap when the size
+        # check saw a stale small value).
         try:
             with open(full, "rb") as fh:
-                raw = fh.read()
+                raw = fh.read(MAX_FILE_BYTES + 1)
         except OSError:
             parts.append(header + "[skipped: unreadable]\n")
+            continue
+        if len(raw) > MAX_FILE_BYTES:
+            parts.append(header + "[skipped: too large]\n")
+            continue
+        if total + len(raw) > MAX_TOTAL_BYTES:
+            parts.append(header + "[skipped: total cap]\n")
             continue
         if b"\x00" in raw:
             parts.append(header + "[skipped: binary]\n")

@@ -112,10 +112,15 @@ def _wrap_reader(agent: Any, tool):
     return _replace_tool(tool, handler=read_guarded)
 
 
-def _auto_read(agent: Any, orig_reader: Callable | None, path: str) -> None:
-    """Bounded grounding read before an edit. Never raises, never fails."""
+def _auto_read(agent: Any, orig_reader: Callable | None, path: str) -> bool:
+    """Bounded grounding read before an edit. Never raises.
+
+    Returns True only when the read actually succeeded (non-ERROR
+    result) — the caller must not mark the file grounded on a failed
+    auto-read (the exception used to be swallowed and _record ran
+    unconditionally, marking stale content fresh)."""
     if orig_reader is None:
-        return
+        return False
     # The read's text is discarded — the MODEL never sees it — so it must
     # not count as "the agent read this file": read_file records a
     # filestat baseline, and refreshing that baseline here silently
@@ -130,8 +135,10 @@ def _auto_read(agent: Any, orig_reader: Callable | None, path: str) -> None:
         before = store.get(key)
     except Exception:
         _fs = None
+    read_ok = False
     try:
-        orig_reader(path, 1, _AUTO_READ_LIMIT)
+        result = orig_reader(path, 1, _AUTO_READ_LIMIT)
+        read_ok = isinstance(result, str) and not result.startswith("ERROR")
     except Exception:
         pass
     if _fs is not None:
@@ -142,6 +149,7 @@ def _auto_read(agent: Any, orig_reader: Callable | None, path: str) -> None:
                 store.pop(key, None)
         except Exception:
             pass
+    return read_ok
 
 
 def _wrap_editor(agent: Any, tool, orig_reader: Callable | None):
@@ -160,10 +168,11 @@ def _wrap_editor(agent: Any, tool, orig_reader: Callable | None):
             # Existing file: must be grounded in a fresh read first.
             if not _is_fresh(agent, normed):
                 # Auto-read (bounded) so the *model* sees fresh content
-                # this turn; never fails the edit if the read errors.
-                _auto_read(agent, orig_reader, path)
-                _record(agent, normed)
-                grounded = True
+                # this turn; never fails the edit if the read errors, but
+                # only record grounding when the read actually succeeded.
+                if _auto_read(agent, orig_reader, path):
+                    _record(agent, normed)
+                    grounded = True
         result = orig(*args, **kwargs)
         # Our own successful write keeps the file fresh, so consecutive
         # edits by the agent don't trigger a redundant re-read.

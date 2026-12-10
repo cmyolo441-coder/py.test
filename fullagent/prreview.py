@@ -53,8 +53,10 @@ _SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 # PR reference parsing
 # ---------------------------------------------------------------------------
 
+# Host boundary before github.com: "fakegithub.com/owner/repo/pull/1"
+# matched the bare substring and fetched THAT owner/repo from real GitHub.
 _GITHUB_URL_RE = re.compile(
-    r"https?://(?:www\.)?github\.com/([^/\s?#]+)/([^/\s?#]+)/pull/(\d+)",
+    r"https?://(?<![A-Za-z0-9.-])(?:www\.)?github\.com/([^/\s?#]+)/([^/\s?#]+)/pull/(\d+)",
     re.IGNORECASE)
 _OWNER_REPO_NUM_RE = re.compile(r"^([^/\s#]+)/([^/\s#]+)#(\d+)$")
 _BARE_NUM_RE = re.compile(r"^#?(\d+)$")
@@ -166,6 +168,10 @@ def _fetch_via_gh(number: str, repo_full: str) -> Optional[str]:
         return None  # gh missing / timed out → caller tries the API
     out = (proc.stdout or "").strip()
     if proc.returncode == 0 and out:
+        # Same cap as the API path: an uncapped gh diff was pulled whole
+        # into RAM (the API reads at most API_MAX_BYTES).
+        if len(out) > API_MAX_BYTES:
+            out = out[:API_MAX_BYTES]
         return out
     return None
 

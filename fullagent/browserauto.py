@@ -110,6 +110,14 @@ def _metadata_block(url: str) -> str:
     import ipaddress
     import socket
     import urllib.parse
+    # Reject backslashes / whitespace / control chars outright: WHATWG URL
+    # parsing (Chromium) treats "\" as an authority terminator like "/",
+    # while urllib.parse does not — `http://169.254.169.254\@example/` is
+    # host=example to us but host=169.254.169.254 to the browser. Any URL
+    # needing those characters must be percent-encoded by the caller.
+    if any(c == "\\" or c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F
+           for c in url):
+        return "malformed URL (backslash/whitespace/control character)"
     try:
         host = urllib.parse.urlparse(url).hostname or ""
     except ValueError:
@@ -125,8 +133,11 @@ def _metadata_block(url: str) -> str:
         return f"blocked cloud-metadata host: {host}"
     try:
         infos = socket.getaddrinfo(h, None, proto=socket.IPPROTO_TCP)
-    except OSError:
-        return ""
+    except (OSError, ValueError):
+        # Fail CLOSED: a resolver error here (incl. IDNA-invalid hosts,
+        # which raise UnicodeEncodeError — a ValueError) must not become
+        # "allow" while Chromium resolves via its own resolver/DoH.
+        return f"could not resolve host (blocked fail-closed): {host}"
     for info in infos:
         try:
             ip = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
@@ -165,12 +176,23 @@ class _BrowserSession:
             if executable is None:
                 pw.stop()
                 return BROWSER_MISSING_MSG
-            browser = pw.chromium.launch(
-                headless=True,
-                executable_path=executable,
-                args=["--no-sandbox", "--disable-dev-shm-usage"])
+            try:
+                # Prefer Chromium's own sandbox; --no-sandbox (which drops
+                # renderer isolation entirely) is only a fallback for
+                # environments where the sandbox cannot start (root /
+                # containers without userns) and the first launch fails.
+                browser = pw.chromium.launch(
+                    headless=True,
+                    executable_path=executable,
+                    args=["--disable-dev-shm-usage"])
+            except Exception:
+                browser = pw.chromium.launch(
+                    headless=True,
+                    executable_path=executable,
+                    args=["--no-sandbox", "--disable-dev-shm-usage"])
             page = browser.new_page()
             page.set_default_timeout(self._timeout)
+            self._install_request_guard(page)
         except Exception as e:  # noqa: BLE001 — real launch failure
             if browser is not None:
                 try:
@@ -186,6 +208,43 @@ class _BrowserSession:
                     f"{type(e).__name__}: {e}")
         self._pw, self._browser, self._page = pw, browser, page
         return ""
+
+    @staticmethod
+    def _install_request_guard(page) -> None:
+        """Abort any request (navigation, redirect hop, subresource) to a
+        metadata/link-local target. The initial-URL check alone was
+        bypassable via a 302 to 169.254.169.254. Best-effort: if this
+        Playwright build lacks page.route, the post-navigation final-URL
+        check in open_url still applies."""
+        route_fn = getattr(page, "route", None)
+        if not callable(route_fn):
+            return
+
+        def _guard(route) -> None:
+            try:
+                req_url = route.request.url
+            except Exception:
+                try:
+                    route.abort()
+                except Exception:
+                    pass
+                return
+            if isinstance(req_url, str) and req_url.lower().startswith(
+                    ("http://", "https://")) and _metadata_block(req_url):
+                try:
+                    route.abort()
+                    return
+                except Exception:
+                    pass
+            try:
+                route.continue_()
+            except Exception:
+                pass
+
+        try:
+            route_fn("**/*", _guard)
+        except Exception:
+            pass
 
     def _ensure(self):
         """Return (error, page); launches lazily. Never raises."""
@@ -237,7 +296,21 @@ class _BrowserSession:
         try:
             page.goto(url, timeout=self._timeout,
                       wait_until="domcontentloaded")
-            return f"title: {page.title()}\nurl: {page.url}"
+            final_url = page.url
+            # Re-check the FINAL url (redirects): a public URL that 302s
+            # to the metadata endpoint must not become snapshot-able page
+            # content. Blank the page so the response cannot be read back.
+            if isinstance(final_url, str) and final_url.lower().startswith(
+                    ("http://", "https://")):
+                blocked_final = _metadata_block(final_url)
+                if blocked_final:
+                    try:
+                        page.goto("about:blank", timeout=2000)
+                    except Exception:
+                        pass
+                    return (f"ERROR: redirect blocked ({blocked_final}); "
+                            f"final url was {final_url}")
+            return f"title: {page.title()}\nurl: {final_url}"
         except Exception as e:  # noqa: BLE001 — real nav failure
             return f"ERROR: {type(e).__name__}: {e}"
 

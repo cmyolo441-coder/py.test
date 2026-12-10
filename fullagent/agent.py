@@ -272,7 +272,10 @@ def _signature(name: str, args: dict) -> str:
     """Canonical approach signature — the dead-end ledger key."""
     payload = json.dumps({"name": name, "args": args},
                          sort_keys=True, ensure_ascii=False, default=str)
-    return hashlib.sha256(payload.encode()).hexdigest()[:16]
+    # errors="replace": tool args carrying a lone surrogate (\ud800 from
+    # provider JSON) used to raise UnicodeEncodeError out of _gate.
+    return hashlib.sha256(
+        payload.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 def _inside_tool_run(msgs: list, idx: int) -> bool:
@@ -393,7 +396,12 @@ class Notifier:
                 # Pooled keep-alive session: sink posts to the same host
                 # skip the TLS handshake on every event.
                 from .client import shared_session
-                shared_session().post(self.sink, json=record, timeout=5)
+                resp = shared_session().post(self.sink, json=record,
+                                             timeout=5)
+                # A 4xx/5xx response is NOT a successful delivery (post
+                # without raise_for_status doesn't raise on HTTP errors,
+                # and `sent` used to count them as delivered).
+                resp.raise_for_status()
             self.sent += 1
             return True
         except Exception as e:  # noqa: BLE001
@@ -438,19 +446,28 @@ class ToolTimeout(Exception):
     def __init__(self, name: str, limit: float):
         self.name = name
         self.limit = limit
+        # Honest contract: subprocess trees are killed and cooperative
+        # handlers are signalled via should_cancel, but a pure-Python
+        # handler ignoring the flag cannot be force-stopped (its daemon
+        # thread may finish its current work in the background).
         super().__init__(f"Tool {name} timed out after "
-                         f"{_fmt_timeout(limit)}s and was killed.")
+                         f"{_fmt_timeout(limit)}s — subprocess tree "
+                         "killed and handler signalled to stop.")
 
 
 import threading as _threading
+import weakref as _weakref
 
 # shared, re-entrant guard for Agent.__getattr__ lazy subsystem init
 _SUBSYSTEM_INIT_LOCK = _threading.RLock()
 
 
 class Agent:
-    # cache for _handler_takes_cancel (handler -> bool)
-    _cancel_kwarg_cache: dict = {}
+    # cache for _handler_takes_cancel (handler -> bool). WEAK keys: the
+    # old strong dict retained every per-Agent handler closure (and its
+    # captured subsystems / event log) for the process lifetime.
+    _cancel_kwarg_cache = _weakref.WeakKeyDictionary()
+    _cancel_kwarg_cache_lock = _threading.Lock()
     # Lazily-built subsystems (Worker 8/20 — startup time).
     #
     # Constructing an Agent used to instantiate ~45 subsystems eagerly
@@ -960,8 +977,14 @@ class Agent:
         # Cache key covers both the filter selection AND the progressive-
         # disclosure rank order (worker 12/20): rank is a pure function of
         # the hint, so a different hint must not reuse a stale ordering.
+        _recent = tuple(self._recent_tool_names()) if do_filter else ()
         if _tf is not None and user_text:
-            filt_key = ((_tf.filter_signature(user_text)
+            _reg_token = hashlib.sha256(
+                "\x00".join(self.tools).encode("utf-8", "replace")
+            ).hexdigest()[:12]
+            filt_key = ((_tf.filter_signature(
+                            user_text, recent=_recent,
+                            registry_token=_reg_token)
                          if do_filter else "all")
                         + "|r=" + _tf.rank_signature(user_text))
         else:
@@ -972,7 +995,7 @@ class Agent:
             return self._schemas_cache
         if do_filter and user_text:
             names = _tf.select_tools(
-                self.tools, user_text, recent=self._recent_tool_names())
+                self.tools, user_text, recent=_recent)
             tools = [self.tools[tname] for tname in names]
         else:
             tools = list(self.tools.values())
@@ -1071,6 +1094,11 @@ class Agent:
         mid-turn (Ctrl+T) applies from the next turn, and every request of
         this turn goes to the model the turn records and the status bar
         shows (agent.turn_model_id). No router/fallback picks a model."""
+        # Resolve TurnCancelled BEFORE the try: bare globals in method
+        # bodies don't trigger module __getattr__, so if the pinned turn
+        # raised before bulk-loading, evaluating `except TurnCancelled`
+        # itself raised NameError and masked the real preamble failure.
+        _resolve_lazy("TurnCancelled")
         prev = self.__dict__.get("turn_model_id")
         if not prev:
             try:
@@ -1406,8 +1434,9 @@ class Agent:
                         break
 
                 if result.tool_calls:
-                    self.messages.append(assistant_message(
-                        result.content, result.tool_calls, result.reasoning))
+                    _asst_msg = assistant_message(
+                        result.content, result.tool_calls, result.reasoning)
+                    self.messages.append(_asst_msg)
                     if result.content:
                         turn.assistant_text += result.content
                     # Worker 11/20 — parallel tool execution: parse the whole
@@ -1429,7 +1458,14 @@ class Agent:
                     # orphaned tool responses corrupted canonical history.
                     _pending_notes: list[dict] = []
                     from .client import normalize_tool_call as _norm_tc
-                    for raw_tc in result.tool_calls:
+                    # Iterate the ALREADY-NORMALIZED tool_calls from the
+                    # appended assistant message, not the raw ones:
+                    # re-normalizing raw entries minted NEW fallback ids
+                    # (call_auto_N vs call_auto_M), so tool responses
+                    # carried an id the assistant never issued and the
+                    # pairing sanitizer dropped call+response on the wire.
+                    for raw_tc in (_asst_msg.get("tool_calls")
+                                   or result.tool_calls):
                         # One canonical shape everywhere: normalize every
                         # entry and skip unrecoverable ones. A malformed
                         # entry must never reach tc["function"] as
@@ -1559,14 +1595,19 @@ class Agent:
                             turn.error = _cap_msg
                         else:
                             try:
-                                # args are part of the signature: the same
-                                # error text from DIFFERENT calls (e.g.
-                                # write_file blocked on path A then path B)
-                                # is not a retry loop and must not count.
-                                _arg_blob = json.dumps(
-                                    ev.args, sort_keys=True, default=str)
+                                # Signature is (tool, result) ONLY — not
+                                # args. LoopDetector already keys on
+                                # (tool, args, error) for true retry loops;
+                                # this stall guard exists for the other
+                                # failure mode: the model blindly tweaking
+                                # args while getting a byte-identical error
+                                # back. Hashing args in made this guard a
+                                # duplicate of LoopDetector and its stop
+                                # message unreachable whenever args differed.
+                                # (Blocked/denied results are excluded from
+                                # the hard stop by _is_error below.)
                                 _sig = (name, hashlib.sha256(
-                                    (_arg_blob + "\x00" + ev.result).encode(
+                                    ev.result.encode(
                                         "utf-8", "replace")).hexdigest())
                             except Exception:
                                 _sig = None
@@ -2061,6 +2102,7 @@ class Agent:
     def _trim_oldest_assistant(self, budget: int) -> None:
         """Shrink the oldest assistant messages (they are the least
         actionable once their tool results are gone) until under budget."""
+        _resolve_lazy("estimate_tokens")
         # Walk EVERY long assistant message, oldest first. (The old code
         # re-found the same message on every pass and returned after a
         # single trim, so over-budget context stayed over budget and the
@@ -2088,6 +2130,7 @@ class Agent:
         truncates every tool output, then drops oldest turns until the
         conversation is at most a third of the window — leaving a wide
         margin so the retry is guaranteed to fit."""
+        _resolve_lazy("estimate_tokens")
         self._compact_old_tools(keep=0)
         target = self.model.context_window // 3
         while (estimate_tokens(self.messages, self.model.id) > target
@@ -2613,6 +2656,28 @@ class Agent:
 
     def _gate(self, tool: Tool, args: dict) -> str | None:
         """Return a block reason, or None if the action may proceed."""
+        # Permission DENY rules (permissions.json via permrules) are a
+        # HARD block: they win over every mode, including
+        # bypassPermissions. (Also checked early in _execute_tool, before
+        # hooks run; repeated here so direct _gate callers are covered.)
+        _pr = getattr(self, "perm_rules", None)
+        if _pr is not None and callable(getattr(_pr, "is_denied", None)):
+            try:
+                if _pr.is_denied(tool.name):
+                    return (f"permission deny rule blocks '{tool.name}' "
+                            "(permissions.json) — denied tools never run")
+            except Exception:
+                pass
+        # Permission MODE "plan" set without the planmode flag (e.g. via
+        # PermissionManager.set_mode directly): block mutating tools.
+        # When _plan_mode is set, the planmode gate in _execute_tool
+        # governs instead, including its approval flow.
+        _perms = getattr(self, "permissions", None)
+        if (_perms is not None and getattr(_perms, "mode", None) == "plan"
+                and not getattr(self, "_plan_mode", False)
+                and tool.risk != "safe" and tool.name != "PlanWrite"):
+            return ("permission mode 'plan' blocks mutating tools until "
+                    "the plan is approved")
         # autonomy ladder (§22)
         if tool.name in _MUTATING_TOOLS:
             if self.autonomy <= 1:
@@ -2662,14 +2727,16 @@ class Agent:
         measurable in tight tool loops."""
         cache = Agent._cancel_kwarg_cache
         try:
-            return cache[handler]
+            with Agent._cancel_kwarg_cache_lock:
+                return cache[handler]
         except KeyError:
             pass
-        except TypeError:  # unhashable handler — introspect directly
+        except TypeError:  # unhashable/non-weakrefable — introspect directly
             return Agent._has_cancel_kwarg(handler)
         takes = Agent._has_cancel_kwarg(handler)
         try:
-            cache[handler] = takes
+            with Agent._cancel_kwarg_cache_lock:
+                cache[handler] = takes
         except TypeError:
             pass
         return takes
@@ -2744,12 +2811,28 @@ class Agent:
 
         outcome: dict = {}
         spawned: list = []
+        # Cooperative stop: on timeout we set this event and any handler
+        # polling its should_cancel flag (shell/web tools) aborts itself;
+        # the wrapper ORs it with the caller's original flag (Esc). A
+        # handler that never polls cannot be force-stopped — its daemon
+        # thread may finish in the background (documented in ToolTimeout).
+        _timeout_cancel = threading.Event()
+        call_args = dict(args)
+        call_extra = dict(extra)
+        if "should_cancel" in call_extra and callable(call_extra["should_cancel"]):
+            _orig_cancel = call_extra["should_cancel"]
+
+            def _combined_cancel(_orig=_orig_cancel) -> bool:
+                return bool(_timeout_cancel.is_set() or _orig())
+
+            call_extra["should_cancel"] = _combined_cancel
 
         def _target():
             try:
                 with _tracker() as _spawned:
                     outcome["spawned"] = _spawned
-                    outcome["result"] = tool.handler(**args, **extra)
+                    outcome["result"] = tool.handler(**call_args,
+                                                     **call_extra)
             except BaseException as e:  # noqa: BLE001 — re-raised below
                 outcome["error"] = e
 
@@ -2759,6 +2842,7 @@ class Agent:
         worker.join(limit)
         spawned = list(outcome.get("spawned") or [])
         if worker.is_alive():
+            _timeout_cancel.set()
             try:
                 from .tools import _kill_process_tree
                 for p in spawned:
@@ -2769,6 +2853,7 @@ class Agent:
                         pass
             except Exception:
                 pass
+            worker.join(timeout=1.0)  # cooperative handlers exit promptly
             raise ToolTimeout(tool.name, limit)
         if "error" in outcome:
             raise outcome["error"]
@@ -2788,6 +2873,27 @@ class Agent:
                         + ", ".join(self.tools)
             return
 
+        # Permission deny rules FIRST (before hooks/attribution): a denied
+        # tool must not run hooks, snapshots, or the handler — deny is a
+        # hard block even under bypassPermissions / auto-approve.
+        _pr = getattr(self, "perm_rules", None)
+        if _pr is not None and callable(getattr(_pr, "is_denied", None)):
+            try:
+                _denied = _pr.is_denied(tool.name)
+            except Exception as _e:
+                _log.warning("perm deny check failed for %s: %s",
+                             tool.name, _e)
+                _denied = False
+            if _denied:
+                _reason = (f"permission deny rule blocks '{tool.name}' "
+                           "(permissions.json) — denied tools never run")
+                ev.status = "blocked"
+                ev.result = f"ERROR: blocked — {_reason}"
+                self.log.append("tool.blocked", {"name": ev.name,
+                                                 "reason": _reason},
+                                causation_id=causation_id)
+                return
+
         # §38.1 attribution — orphans are rejected before execution
         clause_id, orphan = self._attribute(ev.name)
         ev.clause_id = clause_id
@@ -2803,7 +2909,7 @@ class Agent:
         try:
             from .planmode import should_block_mutating_tool
             plan_blocked, plan_msg = should_block_mutating_tool(
-                tool.name, tool.risk)
+                tool.name, tool.risk, self)
             if plan_blocked:
                 ev.status = "blocked"
                 ev.result = f"ERROR: blocked — {plan_msg}"
@@ -2811,8 +2917,18 @@ class Agent:
                                 {"name": ev.name, "reason": plan_msg},
                                 causation_id=causation_id)
                 return
-        except Exception:
-            pass
+        except Exception as _e:
+            # Fail CLOSED for mutating tools: a broken plan gate must not
+            # silently wave mutations through. Safe tools still run.
+            _log.warning("plan-mode gate failed for %s: %s", tool.name, _e)
+            if tool.name != "PlanWrite" and tool.risk != "safe":
+                _reason = f"plan-mode gate failed ({_e}) — blocked fail-closed"
+                ev.status = "blocked"
+                ev.result = f"ERROR: blocked — {_reason}"
+                self.log.append("tool.blocked",
+                                {"name": ev.name, "reason": _reason},
+                                causation_id=causation_id)
+                return
 
         # Feature: PreToolUse hooks (can block or patch args)
         if getattr(self, "hooks_enabled", False):
@@ -2827,8 +2943,19 @@ class Agent:
                                     causation_id=causation_id)
                     return
                 ev.args = patched
-            except Exception:
-                pass
+            except Exception as _e:
+                # Fail CLOSED for mutating tools: a broken PreToolUse hook
+                # engine must not silently approve the call it was meant
+                # to inspect. Safe tools still run.
+                _log.warning("pre-tool hook failed for %s: %s", tool.name, _e)
+                if tool.risk != "safe":
+                    _reason = f"pre-tool hook failed ({_e}) — blocked fail-closed"
+                    ev.status = "blocked"
+                    ev.result = f"ERROR: blocked — {_reason}"
+                    self.log.append("tool.blocked",
+                                    {"name": ev.name, "reason": _reason},
+                                    causation_id=causation_id)
+                    return
 
         # Feature: auto-checkpoint before risky tools
         try:
@@ -2850,7 +2977,38 @@ class Agent:
         needs_ask = (block == "ASK"
                      or (tool.risk == RISK_CONFIRM and not self.cfg.auto_approve
                          and self.autonomy < 4))
-        if needs_ask and not self.cfg.auto_approve:
+        # Permission rules/mode refine the APPROVAL decision (they never
+        # waive the hard blocks above: deny, plan, autonomy-L1, dead-end).
+        # Explicit allow -> no prompt. Explicit ask -> prompt even under
+        # auto_approve (a per-tool rule is more specific than the global
+        # switch), unless the mode is bypassPermissions. bypassPermissions
+        # -> no prompts. acceptEdits -> edit tools prompt-free.
+        _force_ask = False
+        try:
+            _perms = getattr(self, "permissions", None)
+            _mode = getattr(_perms, "mode", None) if _perms is not None else None
+            _explicit_allow = _explicit_ask = False
+            _pr2 = getattr(self, "perm_rules", None)
+            if _pr2 is not None and callable(getattr(_pr2, "rules", None)):
+                _lists = _pr2.rules() or {}
+                _lname = tool.name.lower()
+                _explicit_allow = any(
+                    str(e).lower() == _lname for e in _lists.get("allow", []))
+                _explicit_ask = any(
+                    str(e).lower() == _lname for e in _lists.get("ask", []))
+            if _explicit_allow:
+                needs_ask = False
+            elif _explicit_ask:
+                needs_ask = True
+                _force_ask = _mode != "bypassPermissions"
+            elif _mode == "bypassPermissions":
+                needs_ask = False
+            elif (_mode == "acceptEdits" and _perms is not None
+                    and _perms.allows(tool.name, tool.risk)):
+                needs_ask = False
+        except Exception:
+            pass
+        if needs_ask and (not self.cfg.auto_approve or _force_ask):
             if not approve(tool, ev.args):
                 ev.status = "denied"
                 ev.result = "ERROR: user denied this action. Ask the user " \
@@ -2875,7 +3033,21 @@ class Agent:
                                     causation_id=causation_id,
                                     correlation_id=clause_id)
             except Exception as e:  # noqa: BLE001
+                # Fail CLOSED: "no mutating tool runs without a committed
+                # recovery path" is this module's invariant. Disk-full is
+                # exactly when the snapshot matters — proceeding without
+                # one destroys the only recovery copy. (The subagent
+                # write path already fails closed the same way.)
                 _log.warning("snapshot before %s failed: %s", ev.name, e)
+                _reason = (f"pre-write snapshot failed ({e}) — blocked "
+                           "fail-closed; free disk space and retry")
+                ev.status = "blocked"
+                ev.result = f"ERROR: blocked — {_reason}"
+                self.log.append("tool.blocked",
+                                {"name": ev.name, "reason": _reason},
+                                causation_id=causation_id,
+                                correlation_id=clause_id)
+                return
 
         self.log.append("tool.call", {"name": ev.name, "args": ev.args},
                         actor="sovereign", provenance="model",
@@ -2890,8 +3062,12 @@ class Agent:
                 _ui = getattr(self, "ui", None)
                 try:
                     _proceed = _preview(ev.name, ev.args, _ui)
-                except Exception:
-                    _proceed = True
+                except Exception as _e:
+                    # Preview machinery broke: fall back to the normal
+                    # approval prompt instead of silently applying.
+                    _log.warning("diff preview failed for %s: %s",
+                                 ev.name, _e)
+                    _proceed = bool(approve(tool, ev.args))
                 if not _proceed:
                     ev.status = "denied"
                     ev.result = ("ERROR: user declined the diff preview. "
@@ -3214,6 +3390,7 @@ class Agent:
             if ev.seq <= self._notify_seq:
                 break
             pending.append(ev)
+        last_ok = self._notify_seq
         for ev in reversed(pending):  # restore chronological order
             if ev.type in NOTIFY_EVENTS:
                 if not self.notifier.emit(ev.type, ev.data):
@@ -3221,7 +3398,12 @@ class Agent:
                     # event retrying a dead webhook (a failed emit is
                     # already recorded on the notifier)
                     break
-        self._notify_seq = self.log.head()
+            last_ok = ev.seq
+        # Advance ONLY past successfully processed events: setting this
+        # to head() unconditionally skipped the failed event, every
+        # pending event after it, and any event appended concurrently
+        # during the emit loop — those notifications vanished forever.
+        self._notify_seq = last_ok
 
     # -- enterprise: session resume -------------------------------------------------------
 
@@ -3243,6 +3425,18 @@ class Agent:
         catalog.sort(key=lambda c: -c["started"])
         return catalog
 
+    def _clear_transient_caches(self) -> None:
+        """Drop per-turn/focus/compaction state tied to the PREVIOUS
+        timeline (resume/rewind): digests from an abandoned branch must
+        not be re-injected as the compacted context of the new one, and
+        stale focus/error counters must not misfire on resumed history."""
+        self.turns = []
+        self._focus_history.clear()
+        self._error_counts.clear()
+        self._compact_digests.clear()
+        self._compact_check_chars = 0
+        self._focus_transient_errors = 0
+
     def resume_session(self, branch: str) -> int:
         _resolve_lazy("fold")
         """Checkout a branch and rebuild the conversation from the fold.
@@ -3262,9 +3456,11 @@ class Agent:
         self.log.session = self.session_id
         self.messages = []
         self._reseat_system_prompt()
-        self.messages.extend(st.messages)
-        self.turns = []
-        self._focus_history.clear()
+        # Copy the fold's dicts: extending with the cached fold's own
+        # message objects aliased canonical history to the fold cache —
+        # later in-place edits (trims) rewrote the cached projection.
+        self.messages.extend(dict(m) for m in st.messages)
+        self._clear_transient_caches()
         self.log.append("session.resumed",
                         {"branch": branch, "session_id": self.session_id,
                          "messages": len(st.messages)},
@@ -3300,7 +3496,8 @@ class Agent:
         st = fold(self.log, upto_seq=new_head)
         self.messages = []
         self._reseat_system_prompt()
-        self.messages.extend(st.messages)
+        self.messages.extend(dict(m) for m in st.messages)
+        self._clear_transient_caches()
         return new_head, len(st.messages)
 
     def revert_files_to(self, seq: int) -> dict:
@@ -3553,6 +3750,7 @@ class Agent:
     def _daemon_step(self, task: str) -> str:
         """Run one daemon mission step directly, without delegated agents."""
         from .systemprompt import daemon_step_prompt
+        _resolve_lazy("chat_blocking")
         try:
             result = chat_blocking(
                 self.provider, self.model, self.effort,
@@ -3569,6 +3767,7 @@ class Agent:
         tools). The synthesis brief is already blind — it carries only the
         two arguments."""
         from .systemprompt import council_speaker_prompt
+        _resolve_lazy("chat_blocking")
         messages = [{"role": "system", "content": council_speaker_prompt()},
                     {"role": "user", "content": brief}]
         result = chat_blocking(self.provider, self.model, self.effort,
@@ -3580,6 +3779,7 @@ class Agent:
     def _debate_speaker(self, model_id: str, prompt: str) -> str:
         """Route one tournament turn to its participant model."""
         from .systemprompt import debate_speaker_prompt
+        _resolve_lazy("model_by_id", "PROVIDERS", "chat_blocking")
         m = model_by_id(model_id) or self.model
         provider = PROVIDERS.get(m.provider, self.provider)
         result = chat_blocking(
@@ -3634,6 +3834,7 @@ class Agent:
     def _dual_fast(self, question: str) -> str:
         """System 1: one cheap direct model call."""
         from .systemprompt import dual_fast_prompt
+        _resolve_lazy("chat_blocking")
         result = chat_blocking(
             self.provider, self.model, self.effort,
             [{"role": "system", "content": dual_fast_prompt()},

@@ -34,6 +34,27 @@ import threading
 
 # Path constant — the self-test monkeypatches this to a temp file.
 CONFIG_PATH = os.path.join(os.environ.get("FULLAGENT_HOME") or os.path.join(os.path.expanduser("~"), ".fullagent"), "config.json")
+_INITIAL_CONFIG_PATH = CONFIG_PATH
+
+
+def _default_config_path() -> str:
+    """Resolve config.json the SAME way fullagent.config does.
+
+    The legacy derivation above ($FULLAGENT_HOME or ~/.fullagent) misses
+    config._pick_app_dir()'s writable fallback: in an unwritable-home
+    container config.json lives under the tmp fallback while this module
+    used to point at the unwritable home tree (silently disabled).
+    A monkeypatched CONFIG_PATH (tests/self-test) still wins.
+    """
+    if CONFIG_PATH != _INITIAL_CONFIG_PATH:
+        return CONFIG_PATH
+    try:
+        from . import config as _cfg
+        if os.environ.get("FULLAGENT_HOME"):
+            return str(_cfg._pick_app_dir() / "config.json")
+        return str(_cfg.CONFIG_FILE)
+    except Exception:
+        return CONFIG_PATH
 
 USAGE = (
     "usage:\n"
@@ -85,7 +106,10 @@ SCHEMA = {
     },
     "theme": {
         "type": "str",
-        "default": "default",
+        # Must match fullagent.config.Config.theme's default ("dracula"):
+        # with "default" here, /config list reported the wrong effective
+        # theme whenever the user had never explicitly set one.
+        "default": "dracula",
         "desc": "colour theme name",
     },
 }
@@ -132,13 +156,13 @@ class UserConfig:
     """User settings with schema validation and atomic persistence."""
 
     def __init__(self, path: str | None = None) -> None:
-        self.path = path or CONFIG_PATH
+        self.path = path or _default_config_path()
         self._lock = threading.Lock()
         self._data: dict = {}
         self.load()
 
     # -- persistence ----------------------------------------------------
-    def load(self) -> None:
+    def _read_disk(self) -> dict:
         try:
             with open(self.path, "r", encoding="utf-8") as fh:
                 raw = json.load(fh)
@@ -147,8 +171,24 @@ class UserConfig:
         # (and therefore register()) instead of degrading to defaults.
         except (FileNotFoundError, ValueError, OSError):
             raw = {}
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def load(self) -> None:
         with self._lock:
-            self._data = dict(raw) if isinstance(raw, dict) else {}
+            self._data = self._read_disk()
+
+    def _refresh_locked(self) -> None:
+        """Re-read config.json from disk (caller holds the lock).
+
+        config.json has other writers (Config.save). This object's
+        in-memory copy used to be loaded once and then whole-file
+        rewritten on every set(), silently reverting any changes the
+        other writer had made since (and vice versa). Every mutation
+        here is persisted synchronously, so there is never unsaved
+        in-memory state to lose by refreshing first: the disk copy is
+        authoritative, then the caller's single-key patch applies.
+        """
+        self._data = self._read_disk()
 
     def _persist_locked(self) -> None:
         d = os.path.dirname(self.path)
@@ -179,6 +219,7 @@ class UserConfig:
         if key not in SCHEMA:
             raise KeyError(f"unknown setting: {key!r}")
         with self._lock:
+            self._refresh_locked()
             if key in self._data:
                 return self._data[key]
         return SCHEMA[key]["default"]
@@ -209,6 +250,7 @@ class UserConfig:
         if not ok:
             raise ValueError(f"invalid value for {key!r}: {err}")
         with self._lock:
+            self._refresh_locked()
             _missing = object()
             prev = self._data.get(key, _missing)
             self._data[key] = value
@@ -233,6 +275,7 @@ class UserConfig:
                 + ", ".join(self.valid_keys())
             )
         with self._lock:
+            self._refresh_locked()
             _missing = object()
             prev = self._data.pop(key, _missing)
             try:
@@ -365,7 +408,7 @@ def _selftest() -> None:
         assert cfg.get("vim_mode") is False
         assert cfg.get("output_style") == "detailed"
         assert cfg.get("thinking_visible") is True
-        assert cfg.get("theme") == "default"
+        assert cfg.get("theme") == "dracula"
 
         # set with type coercion
         assert cfg.set("auto_approve", "true") is True

@@ -120,7 +120,20 @@ def cached_pct(ui: Any) -> float:
     """
     now = time.time()
     cache = getattr(ui, "_ctx_cache", None)
-    cache_ts = getattr(ui, "_ctx_cache_ts", 0.0)
+    try:
+        cache_ts = float(getattr(ui, "_ctx_cache_ts", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        cache_ts = 0.0  # non-numeric cache stamp must not crash the border
+    # Key the 1s cache to the model/window too: a model switch within
+    # the second must not serve the previous model's percentage.
+    try:
+        _cur_model = getattr(getattr(ui, "agent", None), "model", None)
+        _cur_key = (getattr(_cur_model, "id", None),
+                    getattr(_cur_model, "context_window", None))
+    except Exception:
+        _cur_key = None
+    if getattr(ui, "_ctx_cache_key", None) != _cur_key:
+        cache = None
     if cache is None or now - cache_ts > _CACHE_TTL:
         try:
             agent = getattr(ui, "agent", None)
@@ -130,10 +143,17 @@ def cached_pct(ui: Any) -> float:
         try:
             ui._ctx_cache = new
             ui._ctx_cache_ts = now
+            ui._ctx_cache_key = _cur_key
         except Exception:
             pass
-        return float(new)
-    return float(cache)
+        try:
+            return float(new)
+        except (TypeError, ValueError):
+            return 0.0
+    try:
+        return float(cache)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def context_bar(ui: Any, width: Any = None) -> List[Fragment]:

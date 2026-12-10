@@ -161,46 +161,68 @@ def summarize_capped_turn(turn: Any, goal: str | None = None) -> str:
                 if val and str(val) not in files:
                     files.append(str(val))
 
+    # Errors from ALL calls, not just the summary window: an early
+    # failure is exactly what a resume must not repeat.
     errors: list[str] = []
+    for ev in tools:
+        if (getattr(ev, "status", "") or "") == "error":
+            _nm = getattr(ev, "name", "") or "?"
+            _ag = getattr(ev, "args", {}) or {}
+            errors.append(f"{_nm}({_cap(_args_preview(_ag), 40)})")
+
     # newest calls matter most for resuming — keep the tail of the list
     window = tools[-_SUM_TOOL_CAP:]
     skipped = len(tools) - len(window)
     if skipped:
         lines.append(f"  … {skipped} earlier calls omitted (see event log)")
+    call_lines: list[str] = []
     for i, ev in enumerate(window, skipped + 1):
         name = getattr(ev, "name", "") or "?"
         args = getattr(ev, "args", {}) or {}
         status = getattr(ev, "status", "") or "?"
         result = getattr(ev, "result", "") or ""
         ap = _args_preview(args)
-        lines.append(
+        call_lines.append(
             f"  {i}. {name} {ap} — {status} — "
             f"{_cap(result, _SUM_RESULT_PREVIEW)}")
-        if status == "error":
-            errors.append(f"{name}({_cap(_args_preview(args), 40)})")
 
     if files:
         lines.append("")
-        lines.append(f"Files touched: {', '.join(files[:10])}")
+        lines.append("Files touched: "
+                     + ", ".join(_cap(f, 80) for f in files[:10]))
 
     tail = _cap(getattr(turn, "assistant_text", "") or "", 200)
     if tail:
         lines.append("")
         lines.append(f"Assistant's last partial reply: {tail}")
 
-    lines.append("")
+    # The resumption-critical tail (why it stopped / errors / PENDING)
+    # is RESERVED budget: the old end-truncation at _SUM_TEXT_CAP cut
+    # exactly these lines off whenever paths/results ran long.
     err = (getattr(turn, "error", "") or "").strip()
-    lines.append(f"Why it stopped: {err or 'tool-call cap reached'}")
+    tail_lines = ["", f"Why it stopped: {err or 'tool-call cap reached'}"]
     if errors:
-        lines.append(f"Calls that errored ({len(errors)}): "
-                     f"{', '.join(errors[:6])}")
-    lines.append("")
-    lines.append("PENDING: whatever in the user goal above is not yet "
-                 "done. Pick up from the last completed step — do not "
-                 "repeat successful work.")
+        tail_lines.append(f"Calls that errored ({len(errors)}): "
+                          f"{', '.join(errors[:6])}")
+    tail_lines.append("")
+    tail_lines.append("PENDING: whatever in the user goal above is not yet "
+                      "done. Pick up from the last completed step — do not "
+                      "repeat successful work.")
+    tail_text = "\n".join(tail_lines)
 
-    body = "\n".join(lines)
-    return body if len(body) <= _SUM_TEXT_CAP else body[:_SUM_TEXT_CAP] + "…"
+    def _assemble() -> str:
+        return "\n".join(lines + call_lines) + "\n" + tail_text
+
+    # Shed the OLDEST call lines first (newest calls matter most).
+    while len(call_lines) > 1 and len(_assemble()) > _SUM_TEXT_CAP:
+        call_lines.pop(0)
+    body = _assemble()
+    if len(body) <= _SUM_TEXT_CAP:
+        return body
+    # Still over (huge goal/paths): truncate the HEAD, keep the tail.
+    head_room = max(0, _SUM_TEXT_CAP - len(tail_text) - 2)
+    head_text = "\n".join(lines + call_lines)
+    return head_text[:head_room] + "…\n" + tail_text
 
 
 # ---------------------------------------------------------------------------

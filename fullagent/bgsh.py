@@ -235,7 +235,13 @@ def launch(command: str, description: str = "",
     desc = (description.strip() if isinstance(description, str)
             and description.strip() else command.strip()[:60])
 
-    task = _BgTask(uuid.uuid4().hex[:12], desc, secs)
+    # 48-bit ids: re-roll on collision instead of silently overwriting a
+    # live task in the registry (its pumps keep running unreachable).
+    _tid = uuid.uuid4().hex[:12]
+    with _TASKS_LOCK:
+        while _tid in _TASKS:
+            _tid = uuid.uuid4().hex[:12]
+    task = _BgTask(_tid, desc, secs)
     argv = _shell_argv()
     if argv is None:
         task.status = STATUS_ERROR
@@ -269,6 +275,8 @@ def launch(command: str, description: str = "",
             threading.Thread(target=_watch, args=(task,),
                              daemon=True, name=f"bgsh-watch-{task.id}").start()
     with _TASKS_LOCK:
+        while task.id in _TASKS:
+            task.id = uuid.uuid4().hex[:12]
         _TASKS[task.id] = task
         _evict_finished_locked()
     return task.id
@@ -400,12 +408,14 @@ def _handle_bash_output(**kwargs: Any) -> str:
     task = _get(task_id)
     if task is None:
         return f"ERROR: unknown background task id: {task_id!r}"
-    new_out, new_err = _read_new(task)
     with task._lock:
         full_out = "".join(task._stdout)
         status = task.status
         rc = task.returncode
     if tail_lines is not None:
+        # NOTE: do NOT call _read_new here — it advances the incremental
+        # offsets, permanently eating output the next poll would return.
+        # The tail branch snapshots under lock without advancing.
         try:
             n = int(tail_lines)
         except (TypeError, ValueError, OverflowError):
@@ -424,6 +434,7 @@ def _handle_bash_output(**kwargs: Any) -> str:
         lines = combined.splitlines(keepends=True)
         body = "".join(lines[-n:]) if n else ""
     else:
+        new_out, new_err = _read_new(task)
         body = _render(new_out, new_err)
     if not body.strip():
         body = "(no new output)"

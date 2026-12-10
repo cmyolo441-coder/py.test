@@ -63,12 +63,24 @@ def _config_path() -> str:
     return os.path.join(os.path.expanduser("~"), ".fullagent", "config.json")
 
 
+def _coerce_bool(v, default: bool = False) -> bool:
+    """Config values may be hand-edited strings: bool("false") is True —
+    coerce string forms explicitly instead of enabling vi on "false"."""
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        return v.strip().lower() in ("true", "1", "yes", "y", "on")
+    if v is None:
+        return default
+    return bool(v)
+
+
 def load_vim_mode() -> bool:
     """Read the persisted preference; default ``False`` (emacs)."""
     cfg = _user_config()
     if cfg is not None:
         try:
-            return bool(cfg.get(CONFIG_KEY))
+            return _coerce_bool(cfg.get(CONFIG_KEY))
         except Exception:
             pass  # fall through to the direct reader
     return _load_vim_mode_direct()
@@ -94,7 +106,7 @@ def _load_vim_mode_direct() -> bool:
         with open(_config_path(), "r", encoding="utf-8") as fh:
             data = json.load(fh)
         if isinstance(data, dict):
-            return bool(data.get(CONFIG_KEY, False))
+            return _coerce_bool(data.get(CONFIG_KEY, False))
     except (OSError, ValueError):
         pass
     return False
@@ -130,15 +142,27 @@ def _persist_vim_mode_direct(enabled: bool) -> None:
     except (OSError, ValueError):
         data = {}
     data[CONFIG_KEY] = bool(enabled)
+    tmp = None
     try:
         parent = os.path.dirname(path)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
+        # Unique tmp (fixed path+".tmp" raced concurrent processes).
+        import tempfile
+        fd, tmp = tempfile.mkstemp(dir=parent or ".", prefix=".vim-",
+                                   suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, path)
+        tmp = None
     except OSError:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         pass  # persistence is best-effort; the in-memory value still wins
 
 
@@ -239,8 +263,12 @@ def handle_vim(ui: Any, arg: str) -> None:
 
     set_vim_mode(ui, enabled)
     mode = "vi" if enabled else "emacs"
-    info(f"✓ vi keybindings {'on' if enabled else 'off'} — "
-         f"input editing mode is now {mode}")
+    if getattr(ui, "app", None) is None:
+        info(f"✓ vi keybindings {'on' if enabled else 'off'} — "
+             f"applies when the prompt starts ({mode} mode)")
+    else:
+        info(f"✓ vi keybindings {'on' if enabled else 'off'} — "
+             f"input editing mode is now {mode}")
 
 
 # ---------------------------------------------------------------------------

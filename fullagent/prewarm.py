@@ -157,6 +157,8 @@ def compact_fits(messages: list, bundle: "FlightBundle",
     margin — otherwise the caller runs the normal full estimate.
     """
     from .client import estimate_tokens  # lazy: client is heavy
+    if bundle.est is None:
+        return False  # worker died before estimating: never trust a 0
     appended = messages[bundle.snapshot_len:]
     if appended:
         est_now = bundle.est + estimate_tokens(appended, model_id)
@@ -203,7 +205,11 @@ class FlightBundle:
     window: int = 40
     model_id: str = ""
     chars: int = 0
-    est: int = 0                          # estimate_tokens(snapshot)
+    # None until the worker finishes estimate_tokens: a worker that died
+    # mid-compute leaves est=None/ok=False, and consume() must never
+    # treat that as "0 tokens" (which skipped needed compaction).
+    est: int | None = None                # estimate_tokens(snapshot)
+    ok: bool = False                     # set only after ALL computes done
     schema_tokens: int = 0
     budget: int = 0
     # path -> filestat fingerprint (mtime_ns, size, content_digest) | None
@@ -314,6 +320,11 @@ class FlightPrewarmer:
             for p in paths:
                 probes[p] = _stat(p)
             bundle.probes = probes
+            # Only now is the bundle complete/consumable. Any failure
+            # above leaves ok=False (and est possibly still None) so
+            # consume() falls back to the normal path instead of
+            # trusting partial zeros.
+            bundle.ok = True
         except Exception:
             pass  # a dead worker just means the normal path runs
         finally:
@@ -337,6 +348,11 @@ class FlightPrewarmer:
         if bundle is None or bundle.gen != gen or not bundle.done.is_set():
             if bundle is not None:
                 self.misses += 1
+            return None
+        if not getattr(bundle, "ok", False):
+            # Worker finished (done set in finally) but died mid-compute:
+            # est/first_user/probes may be partial zeros — never consume.
+            self.misses += 1
             return None
         try:
             messages = agent.messages

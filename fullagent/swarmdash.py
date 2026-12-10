@@ -891,7 +891,18 @@ def _detail_rows(w: Optional[dict], *, inner: int, colors: dict,
             rows.append([(dim, "result"),
                          (fg, " " + ellipsize(clean(w.get("summary")),
                                               max(4, inner - 7)))])
-    rows = rows[:DETAIL_ROWS]
+    # Error/result row is appended LAST but is the most important line
+    # in the panel: reserve it a slot instead of truncating it away
+    # when task+recent+files already fill the budget.
+    if len(rows) > DETAIL_ROWS:
+        _tail_row = None
+        for _r in rows[DETAIL_ROWS - 1:]:
+            if _r and _r[0][1].strip() in ("error", "result"):
+                _tail_row = _r
+                break
+        rows = rows[:DETAIL_ROWS]
+        if _tail_row is not None and _tail_row not in rows:
+            rows[-1] = _tail_row
     while len(rows) < DETAIL_ROWS:
         rows.append([])
     return rows
@@ -1415,11 +1426,13 @@ class AutoContinueGate:
         """Un-commit a fingerprint whose follow-up turn failed to start —
         check() consumes the fingerprint BEFORE the caller launches the
         thread, so a failed start used to suppress that result set
-        forever."""
+        forever. fp=None (caller couldn't compute one — check() then
+        substituted ("n", pending)) rolls back whatever was committed."""
         with self._lock:
-            if self._last_fp == fp:
+            if fp is None or self._last_fp == fp:
+                if self._last_fp is not None:
+                    self.fired = max(0, self.fired - 1)
                 self._last_fp = None
-                self.fired = max(0, self.fired - 1)
 
     def waiting(self) -> bool:
         with self._lock:

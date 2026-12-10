@@ -51,8 +51,9 @@ def send_notification(title: str, body: str = "") -> bool:
     if shutil.which("notify-send") is None:
         return False
     try:
+        # "--" stops a title starting with "-" being parsed as a CLI flag.
         proc = subprocess.run(
-            ["notify-send", str(title), str(body)],
+            ["notify-send", "--", str(title), str(body)],
             capture_output=True,
             text=True,
             timeout=10,
@@ -73,11 +74,26 @@ def load_config(path: str = CONFIG_PATH) -> Dict[str, Any]:
 
 
 def save_config(config: Dict[str, Any], path: str = CONFIG_PATH) -> bool:
-    """Save the notify config. Returns True on success, False on error."""
+    """Save the notify config atomically (tmp + fsync + os.replace):
+    a direct open("w") truncated first, so a crash/concurrent writer
+    left torn JSON and the webhook URL silently vanished."""
     try:
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump(config, fh, indent=2)
+        import tempfile
+        d = os.path.dirname(path) or "."
+        os.makedirs(d, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".notify-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(config, fh, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         return True
     except Exception:
         return False
@@ -164,6 +180,14 @@ def register(agent: Any) -> None:
     from .tools import Tool, RISK_SAFE  # local import: no cycles
 
     tools = getattr(agent, "tools", None)
+    if tools is None:
+        # Duck-typed agents without a tools dict: create one instead of
+        # silently skipping both tool registrations.
+        tools = {}
+        try:
+            agent.tools = tools
+        except Exception:
+            tools = None
     if tools is not None:
         tools["NotifySend"] = Tool(
             "NotifySend",

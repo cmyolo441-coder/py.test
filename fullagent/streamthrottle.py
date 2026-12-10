@@ -58,7 +58,11 @@ class StreamThrottle:
 
     def update(self, text: str) -> None:
         """Buffer the latest text. Never blocks, never drops text."""
-        self._pending = text
+        # Under the lock: an unlocked store racing a flush between its
+        # read of _pending and its clear silently DELETED the new text
+        # (the trailing tokens of a stream could vanish entirely).
+        with self._lock:
+            self._pending = text
 
     def due(self) -> bool:
         """True when at least `interval` seconds passed since last frame."""

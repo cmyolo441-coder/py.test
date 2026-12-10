@@ -21,7 +21,10 @@ import shlex
 __all__ = ["split_args", "expand_arguments", "parse_command_line"]
 
 # Matches $ARGUMENTS, $@, $1..$99 as whole tokens/occurrences.
-_PLACEHOLDER_RE = re.compile(r"\$(?:ARGUMENTS|@|[1-9][0-9]*)")
+# Word boundary after ARGUMENTS: "$ARGUMENTSX" / "$ARGUMENTS2" must NOT
+# expand the $ARGUMENTS prefix (and no positional $1 may eat the "2" of
+# "$12" as $1 + literal "2" — the number alternative is greedy, fine).
+_PLACEHOLDER_RE = re.compile(r"\$(?:ARGUMENTS\b|@|[1-9][0-9]*)")
 
 
 def split_args(text):
@@ -52,10 +55,15 @@ def expand_arguments(template, args):
         return ""
     if args is None:
         args = []
-    try:
-        args = list(args)
-    except Exception:
-        args = []
+    elif isinstance(args, str):
+        # A string is ONE argument, not a char list ("ab" -> ["a", "b"]
+        # used to expand $1='a', $2='b' for a single-word argument).
+        args = [args]
+    else:
+        try:
+            args = list(args)
+        except Exception:
+            args = []
 
     def _repl(match):
         token = match.group(0)

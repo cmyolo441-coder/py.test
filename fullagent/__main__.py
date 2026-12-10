@@ -43,6 +43,21 @@ def _headless(argv: list[str]) -> int:
         print(f"unknown command: {argv[0]}", file=sys.stderr)
         print(__doc__, file=sys.stderr)
         return 2
+    # Extra-arg validation up front (cost junk / goal status extra used
+    # to be silently ignored; now a usage error before Agent build).
+    _cmd = argv[0]
+    if _cmd in ("verify-log", "replay", "cost", "stats", "forge") \
+            and len(argv) > 1:
+        print(f"usage: {_cmd} (no arguments)", file=sys.stderr)
+        return 2
+    if _cmd in ("rewind", "revert", "why") and len(argv) != 2:
+        print(f"usage: {_cmd} <seq>", file=sys.stderr)
+        return 2
+    if _cmd == "goal" and len(argv) > 2 \
+            and argv[1] in ("status", "close"):
+        print(f"usage: goal {argv[1]} (no extra arguments)",
+              file=sys.stderr)
+        return 2
     from . import config
     from .agent import Agent
     from .config import Config
@@ -331,7 +346,18 @@ def main() -> int:
                     default="text",
                     help="headless turn output format (text|json)")
     _ns, argv = _p.parse_known_args(argv)
+    if getattr(_ns, "output_format", "text") == "json" \
+            and _ns.print_ is None:
+        # --output-format json without --print used to be silently
+        # ignored while the TUI launched.
+        print("error: --output-format json requires --print PROMPT",
+              file=sys.stderr)
+        return 2
     if _ns.print_ is not None:
+        if not _ns.print_.strip():
+            print("usage: --print requires a non-empty PROMPT",
+                  file=sys.stderr)
+            return 2
         return _headless_print(_ns.print_, _ns)
     if argv:
         return _headless(argv)

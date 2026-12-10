@@ -18,16 +18,19 @@ def _has_main_block(path: Path) -> bool:
         tree = ast.parse(path.read_text(encoding="utf-8"))
     except (OSError, SyntaxError):
         return False
-    return any(
-        isinstance(node, ast.Compare)
-        and isinstance(node.left, ast.Name)
-        and node.left.id == "__name__"
-        and any(
-            isinstance(value, ast.Constant) and value.value == "__main__"
-            for value in node.comparators
-        )
-        for node in ast.walk(tree)
-    )
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Compare):
+            continue
+        values = [node.left, *node.comparators]
+        has_name = any(isinstance(v, ast.Name) and v.id == "__name__"
+                       for v in values)
+        has_main = any(isinstance(v, ast.Constant) and v.value == "__main__"
+                       for v in values)
+        # Both orientations: __name__ == "__main__" and the reversed
+        # "__main__" == __name__ (was a discovery blind spot).
+        if has_name and has_main:
+            return True
+    return False
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
@@ -57,7 +60,7 @@ def _run_one(m: str) -> tuple[str, bool, str]:
         # with it instead of outliving the run (subprocess.run only killed
         # the direct child).
         proc = subprocess.Popen(
-            [sys.executable, "-m", f"fullagent.{m}"],
+            [sys.executable, "-m", m],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -91,6 +94,7 @@ def _run_one(m: str) -> tuple[str, bool, str]:
     marker = r.stdout + r.stderr
     ok = r.returncode == 0 and (
         "PASS" in marker or "passed" in marker.lower() or "OK:" in marker
+        or " ok" in marker.lower()
     )
     detail = tail
     if not ok:
@@ -103,9 +107,11 @@ def _run_one(m: str) -> tuple[str, bool, str]:
 
 def main() -> int:
     t0 = time.monotonic()
+    # Recursive discovery: subpackages (promptcore/*, enforcex/*) were
+    # invisible to the old top-level glob, so "ALL PASS" never ran them.
     mods = sorted(
-        path.stem
-        for path in (PKG / "fullagent").glob("*.py")
+        ".".join(path.relative_to(PKG).with_suffix("").parts)
+        for path in (PKG / "fullagent").rglob("*.py")
         if path.stem not in skip and _has_main_block(path)
     )
     try:

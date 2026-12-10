@@ -112,8 +112,13 @@ class Cassette:
                     # last occurrence wins (re-recorded pairs)
                     self._offsets[key] = line_off
 
-    def _read_at(self, off: int) -> dict | None:
-        """Fault one response in from disk by offset."""
+    def _read_at(self, off: int, key: str | None = None) -> dict | None:
+        """Fault one response in from disk by offset.
+
+        Verifies the line's key matches the requested key: a stale
+        offset (file externally edited/reordered since indexing) used
+        to replay the WRONG response for a request.
+        """
         try:
             with self.path.open("rb") as f:
                 f.seek(off)
@@ -121,6 +126,8 @@ class Cassette:
         except (OSError, ValueError):
             return None
         if not isinstance(pair, dict):
+            return None
+        if key is not None and pair.get("key") != key:
             return None
         resp = pair.get("response")
         return resp if isinstance(resp, dict) else None
@@ -256,7 +263,7 @@ class Cassette:
                 return copy.deepcopy(self._store[key])
             off = self._offsets.get(key)
             if off is not None:
-                resp = self._read_at(off)
+                resp = self._read_at(off, key)
                 if resp is not None:
                     self.hits += 1
                     self._store_put(key, resp)

@@ -129,7 +129,7 @@ def _truncate(s: str, n: int = 160) -> str:
 # heuristic summary
 # ---------------------------------------------------------------------------
 
-def _extract_decision_lines(middle: list) -> list[str]:
+def _extract_decision_lines(middle: list, summary_msg=None) -> list[str]:
     """Pull "key decision" lines out of assistant messages in the middle chunk."""
     lines: list[str] = []
     seen: set[str] = set()
@@ -163,7 +163,7 @@ def _extract_decision_lines(middle: list) -> list[str]:
                     add("Ran %s on %s" % (name, path))
                 else:
                     add("Ran %s" % name)
-        elif role == "user" and not _is_summary_msg(msg):
+        elif role == "user" and msg is not summary_msg:
             # one short line per user request so intent survives compaction
             first = _content(msg).strip().splitlines()
             if first and first[0].strip():
@@ -213,10 +213,16 @@ def compact_conversation(agent) -> dict:
     """
     try:
         messages = _messages(agent)
-        # drop any stale summary message from a previous compaction so we
-        # never stack summaries on top of each other
-        old_summary = next((m for m in messages if _is_summary_msg(m)), None)
-        messages = [m for m in messages if not _is_summary_msg(m)]
+        # Drop the stale summary from a previous compaction — ONLY the
+        # one at the expected position (first after the optional system
+        # message). A user-authored message merely STARTING with the
+        # marker text elsewhere is real user text: deleting every marker
+        # match silently destroyed it.
+        _si = 1 if (messages and _role(messages[0]) == "system") else 0
+        old_summary = None
+        if _si < len(messages) and _is_summary_msg(messages[_si]):
+            old_summary = messages[_si]
+            messages = messages[:_si] + messages[_si + 1:]
         prefix, middle, tail = _split_conversation(messages)
 
         before_msgs = len(messages) + (1 if old_summary else 0)
@@ -242,7 +248,20 @@ def compact_conversation(agent) -> dict:
                 "did_compact": False,
             }
 
-        decision_lines = _extract_decision_lines(middle)
+        # Carry the PREVIOUS summary's decision lines forward: dropping
+        # the old summary before extraction meant every re-compaction
+        # lost earlier decisions not re-derived from the new middle.
+        decision_lines: list[str] = []
+        if old_summary is not None:
+            for ln in _content(old_summary).splitlines()[1:]:
+                s = ln.strip()
+                if s.startswith("- "):
+                    s = s[2:].strip()
+                if s and not s.startswith("(no key decisions"):
+                    decision_lines.append(s)
+        for ln in _extract_decision_lines(middle, summary_msg=old_summary):
+            if ln not in decision_lines:
+                decision_lines.append(ln)
         if decision_lines:
             body = "\n".join("- " + ln for ln in decision_lines)
         else:
@@ -320,17 +339,22 @@ def do_compact(agent) -> dict:
         "before_chars": report["before_chars"],
         "after_chars": report["after_chars"],
     }
-    try:
-        agent.messages = report["new_messages"]
-    except Exception:
-        pass
-    # SOVEREIGN ENFORCEMENT: the rewrite can drop or displace messages[0];
-    # re-seat the sealed prompt immediately so canonical history never
-    # lives without its constitution (fixes a /compact prompt-drop hole).
-    try:
-        agent._reseat_system_prompt()
-    except Exception:
-        pass
+    # Install ONLY on an actual compaction: when did_compact is False
+    # new_messages is a fallback reshaping (prior-summary reinsertion or
+    # the first+last worst case) — installing it would truncate history
+    # that was never summarized.
+    if report.get("did_compact"):
+        try:
+            agent.messages = report["new_messages"]
+        except Exception:
+            pass
+        # SOVEREIGN ENFORCEMENT: the rewrite can drop or displace messages[0];
+        # re-seat the sealed prompt immediately so canonical history never
+        # lives without its constitution (fixes a /compact prompt-drop hole).
+        try:
+            agent._reseat_system_prompt()
+        except Exception:
+            pass
     return stats
 
 

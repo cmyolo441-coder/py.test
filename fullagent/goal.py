@@ -732,17 +732,30 @@ class GoalContract:
         if not st.active:
             return {"state": ABANDONED, "reasons": ["no active contract"],
                     "bundle": ""}
+        violations: list[dict] = []
         if fresh and self.judge is not None:
             for c in st.clauses:
                 if c.proof and not c.advisory:
                     self.prove_by_predicate(c.id)
-            self.check_anti_clauses()
-            self.check_invariants()
+            violations = (self.check_anti_clauses()
+                          + self.check_invariants())
             # the re-proofs sealed new events — the pre-loop status is
             # stale; refresh once and reuse it below (was: status()
             # recomputed separately by closure_check and evidence_bundle)
             st = self.status()
+        elif self.judge is not None:
+            violations = (self.check_anti_clauses()
+                          + self.check_invariants())
         state, reasons = self.closure_check(st)
+        if violations:
+            # §37.4: the run CANNOT close achieved while an anti-clause /
+            # invariant is violated. check_* only seal clause.regressed
+            # events (which status() ignores for clause state), so feed
+            # the violations into the terminal state explicitly.
+            reasons = list(reasons) + [
+                f"anti/invariant violation {v.get('clause', '?')}: "
+                f"{v.get('detail', '')}" for v in violations]
+            state = BLOCKED
         data = {"state": state, "reasons": reasons}
         if auto:
             data["auto"] = True
@@ -858,6 +871,27 @@ class GoalContract:
                     cs.confidence = float(p.get("confidence", 0.0))
                     cs.evidence_seq = p.get("evidence_seq")
             clauses.append(cs)
+
+        # Attributed cost per clause from cost.incurred events correlated
+        # to the clause (the field existed but was NEVER assigned — the
+        # gravity cost term and drift detection were dead code).
+        _cost_by_clause: dict[str, float] = {}
+        for ev in relevant:
+            if ev.type != "cost.incurred":
+                continue
+            _cid = getattr(ev, "correlation_id", None)
+            if not _cid:
+                continue
+            _d = ev.data if isinstance(ev.data, dict) else {}
+            try:
+                _usd = float(_d.get("usd", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if _usd == _usd and _usd not in (float("inf"), float("-inf")):
+                _cost_by_clause[str(_cid)] = \
+                    _cost_by_clause.get(str(_cid), 0.0) + _usd
+        for c in clauses:
+            c.attributed_cost = _cost_by_clause.get(c.id, 0.0)
 
         # §39.1 distance = 1 - Σ weight * confidence * proven
         distance = 1.0 - sum(c.weight * c.confidence for c in clauses

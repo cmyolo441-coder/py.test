@@ -37,6 +37,7 @@ import fnmatch
 import json
 import logging
 import os
+import signal
 import subprocess
 import tempfile
 import threading
@@ -113,6 +114,7 @@ class WatchManager:
         self._wake = threading.Event()  # poke: instant wake when work arrives
         self._thread: threading.Thread | None = None
         self._running: list[subprocess.Popen] = []  # live action processes
+        self._running_by_watch: dict[str, list[subprocess.Popen]] = {}
         # watch ids whose first scan has been recorded as the baseline
         self._primed: set[str] = set()
         self._dirty = False
@@ -211,7 +213,13 @@ class WatchManager:
             self._primed.discard(watch_id)
             self._state = {k: v for k, v in self._state.items()
                            if k[0] != watch_id}
+            inflight = self._running_by_watch.pop(watch_id, [])
             self._save()
+        # Stops its actions: an in-flight action for a removed watch used
+        # to run to completion despite the tool description promising it
+        # stops them.
+        for proc in inflight:
+            self._kill_proc(proc)
         return existed
 
     def list(self) -> list[dict]:
@@ -240,6 +248,13 @@ class WatchManager:
         t, self._thread = self._thread, None
         if t and t.is_alive():
             t.join(timeout=self.poll_interval + 2)
+        # Kill in-flight actions too: they are detached sessions and
+        # would otherwise outlive the watcher that spawned them.
+        procs = list(self._running)
+        self._running.clear()
+        self._running_by_watch.clear()
+        for proc in procs:
+            self._kill_proc(proc)
 
     def poke(self) -> None:
         """Wake the poll loop immediately so newly added work is picked up."""
@@ -248,16 +263,23 @@ class WatchManager:
     def _loop(self) -> None:
         # Sleeps on _wake: at most one wake per poll_interval when idle,
         # instantly when poke()d (new watch) or when stop() is requested.
+        # The wake is consumed BEFORE polling (not after): a poke landing
+        # DURING a poll stays set and cuts the next wait short, instead
+        # of being cleared away and delaying detection a full interval.
+        wait_s = self.poll_interval
         while not self._stop.is_set():
+            self._wake.wait(wait_s)
+            if self._stop.is_set():
+                break
+            self._wake.clear()
             t0 = time.monotonic()
             try:
                 self.poll_once()
             except Exception:  # noqa: BLE001 — the loop must never die
                 _log.exception("watch: unexpected error in poll loop")
             spent = time.monotonic() - t0
-            self._wake.clear()
             # adaptive: an expensive scan buys a proportionally longer rest
-            self._wake.wait(max(self.poll_interval, spent * _SCAN_DUTY))
+            wait_s = max(self.poll_interval, spent * _SCAN_DUTY)
 
     def poll_once(self) -> int:
         """Run one poll cycle. Returns the number of actions fired."""
@@ -278,6 +300,30 @@ class WatchManager:
     def _reap(self) -> None:
         """Collect finished action processes (no zombies)."""
         self._running = [p for p in self._running if p.poll() is None]
+        self._running_by_watch = {
+            wid: [p for p in procs if p.poll() is None]
+            for wid, procs in self._running_by_watch.items()
+            if any(p.poll() is None for p in procs)
+        }
+
+    @staticmethod
+    def _kill_proc(proc) -> None:
+        try:
+            if proc.poll() is not None:
+                return
+        except Exception:
+            pass
+        try:
+            if os.name == "posix" and os.getpgid(proc.pid) == proc.pid \
+                    and proc.pid != os.getpgrp():
+                os.killpg(proc.pid, signal.SIGKILL)
+                return
+        except Exception:
+            pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
 
     def _poll_watch(self, w: Watch) -> int:
         root = Path(w.path)
@@ -324,11 +370,27 @@ class WatchManager:
                     self._primed.add(w.id)
                 return 0
         fired = 0
+        failed_files: set[str] = set()
         now = time.time()
         with self._lock:
             prev = {f: st for (wid, f), st in self._state.items()
                     if wid == w.id}
         seen: set[str] = set()
+
+        def _gone() -> bool:
+            with self._lock:
+                return w.id not in self.watches
+
+        def _do_fire(event: str, f: str) -> None:
+            nonlocal fired
+            if _gone():
+                return
+            r = self._fire(w, event, f, now)
+            if r > 0:
+                fired += r
+            elif r < 0:
+                failed_files.add(f)
+
         for f, st in list(current.items()):
             seen.add(f)
             if f not in prev:
@@ -342,19 +404,29 @@ class WatchManager:
                         current[f] = st
                     except OSError:
                         pass
-                fired += self._fire(w, "created", f, now)
+                _do_fire("created", f)
             elif prev[f] != st:
-                fired += self._fire(w, "modified", f, now)
+                _do_fire("modified", f)
         for f in prev:
             if f not in seen:
-                fired += self._fire(w, "deleted", f, now)
+                _do_fire("deleted", f)
         with self._lock:
             self._state = {(wid, f): st for (wid, f), st in self._state.items()
                            if wid != w.id}
             if w.id not in self.watches:
                 return fired  # removed mid-poll: don't resurrect its state
             for f, st in current.items():
+                if f in failed_files:
+                    # Fire failed (no slot / spawn error): keep the PREV
+                    # state (or absence) so the next poll retries the
+                    # event instead of losing it forever.
+                    if f in prev:
+                        self._state[(w.id, f)] = prev[f]
+                    continue
                 self._state[(w.id, f)] = st
+            for f in prev:
+                if f not in seen and f in failed_files:
+                    self._state[(w.id, f)] = prev[f]
         return fired
 
     @staticmethod
@@ -390,12 +462,14 @@ class WatchManager:
                 or fnmatch.fnmatch(rel, w.pattern))
 
     def _fire(self, w: Watch, event: str, f: str, now: float) -> int:
+        """Fire one action. Returns 1 fired, 0 debounced, -1 failed to
+        fire (no slot / spawn error / stopping) — callers must NOT commit
+        state for -1 files, or the event is lost forever. The debounce
+        stamp is taken only AFTER a successful spawn."""
         key = f"{w.id}|{event}|{f}"
         last = w._fired.get(key, 0.0)
         if now - last < DEBOUNCE_S:
             return 0  # debounced: same event re-triggered too soon
-        w._fired[key] = now
-        self._prune_fired(w, now, key)
         env = dict(os.environ)
         env["WATCH_EVENT"] = event
         env["WATCH_PATH"] = f
@@ -410,7 +484,7 @@ class WatchManager:
                 break
             if self._stop.is_set() or time.monotonic() >= deadline:
                 w.last_error = "action skipped: too many actions running"
-                return 0
+                return -1
             time.sleep(0.05)
         try:
             # REAL subprocess: fire-and-forget, detached from this process.
@@ -422,8 +496,11 @@ class WatchManager:
         except Exception as e:  # noqa: BLE001 — spawn failure must not kill loop
             _log.warning("watch: failed to spawn action for %s: %s", f, e)
             w.last_error = f"spawn error: {e}"
-            return 0
+            return -1
+        w._fired[key] = now
+        self._prune_fired(w, now, key)
         self._running.append(proc)
+        self._running_by_watch.setdefault(w.id, []).append(proc)
         w.events_fired += 1
         self._dirty = True
         _log.info("watch: %s %s -> action fired (%s)", event, f, w.id)
@@ -471,9 +548,22 @@ _REMOVE_PARAMS = {
 }
 
 
+_active_manager = None
+
+
 def register(agent) -> None:
     """Register WatchAdd/WatchList/WatchRemove and start the watcher."""
+    global _active_manager
+    if _active_manager is not None:
+        # A second register() must not leave the previous manager's
+        # thread polling/saving the same state file (duplicate fires,
+        # last-writer-wins saves): stop it before replacing.
+        try:
+            _active_manager.stop()
+        except Exception:
+            pass
     mgr = WatchManager()
+    _active_manager = mgr
 
     def watch_add(path: str, action: str, pattern: str = "") -> str:
         try:

@@ -101,6 +101,27 @@ class StreamLogger:
         with self._lock:
             if self._fh.closed:
                 raise ValueError(f"StreamLogger {self.stream_id!r} is closed")
+            # Two StreamLoggers on one path: if another instance rotated
+            # the file, our handle now points at the renamed ".1" inode —
+            # writes would vanish from the live log (and ".1" could grow
+            # past max_bytes unbounded). Re-stat the path and reopen if
+            # the inode changed.
+            try:
+                path_stat = os.stat(self.path)
+                cur_stat = os.fstat(self._fh.fileno())
+                if (path_stat.st_ino, path_stat.st_dev) != \
+                        (cur_stat.st_ino, cur_stat.st_dev):
+                    try:
+                        self._fh.close()
+                    except OSError:
+                        pass
+                    self._open_locked()
+            except OSError:
+                try:
+                    self._fh.close()
+                except Exception:
+                    pass
+                self._open_locked()
             if self._size > 0 and self._size + len(data) >= self.max_bytes:
                 try:
                     self._rotate_locked()

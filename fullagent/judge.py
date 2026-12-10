@@ -38,6 +38,40 @@ from ._foundation import get_logger
 
 _log = get_logger("judge")
 
+_REGEX_TIMEOUT_S = 2.0
+
+
+class _RegexTimeout(Exception):
+    pass
+
+
+def _search_guarded(rx, text: str, timeout: float = _REGEX_TIMEOUT_S):
+    """rx.search(text) under a hard wall-clock bound.
+
+    Goal/expect patterns are model-authored: `(a+)+$` against a modest
+    string is catastrophic-backtracking ReDoS that froze the turn loop
+    forever (Python re has no built-in timeout). The search runs on a
+    daemon thread; on timeout the CALLER fails the predicate closed.
+    """
+    import threading
+    box: dict = {}
+
+    def _run() -> None:
+        try:
+            box["m"] = rx.search(text)
+        except BaseException as e:  # noqa: BLE001 — surfaced to caller
+            box["e"] = e
+
+    t = threading.Thread(target=_run, daemon=True, name="judge-regex")
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        raise _RegexTimeout(f"regex exceeded {timeout:g}s "
+                            "(possible catastrophic backtracking)")
+    if "e" in box:
+        raise box["e"]
+    return box.get("m")
+
 # ---------------------------------------------------------------------------
 # Verdict
 # ---------------------------------------------------------------------------
@@ -266,7 +300,11 @@ def check_file_matches(path: str, pattern: str) -> Verdict:
     if not p.is_file():
         return Verdict(False, "file_matches", f"file not found: {p}")
     content = p.read_text(errors="replace")
-    m = rx.search(content)
+    try:
+        m = _search_guarded(rx, content)
+    except _RegexTimeout as e:
+        return Verdict(False, "file_matches",
+                       f"pattern {pattern!r} timed out: {e}")
     if m is None:
         return Verdict(False, "file_matches",
                        f"pattern {pattern!r} not found in {p}")
@@ -366,7 +404,11 @@ def check_diff_assert(path: str, forbid: list | None = None,
         require = [require]
     for pat in forbid or []:
         try:
-            m = re.search(str(pat), content, re.MULTILINE)
+            m = _search_guarded(
+                re.compile(str(pat), re.MULTILINE), content)
+        except _RegexTimeout as e:
+            return Verdict(False, "diff_assert",
+                           f"forbid pattern {pat!r} timed out: {e}")
         except re.error as e:
             return Verdict(False, "diff_assert",
                            f"invalid forbid pattern {pat!r}: {e}")
@@ -377,7 +419,11 @@ def check_diff_assert(path: str, forbid: list | None = None,
                            _clip(_line_around(content, m.start())))
     for pat in require or []:
         try:
-            m = re.search(str(pat), content, re.MULTILINE)
+            m = _search_guarded(
+                re.compile(str(pat), re.MULTILINE), content)
+        except _RegexTimeout as e:
+            return Verdict(False, "diff_assert",
+                           f"require pattern {pat!r} timed out: {e}")
         except re.error as e:
             return Verdict(False, "diff_assert",
                            f"invalid require pattern {pat!r}: {e}")

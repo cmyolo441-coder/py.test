@@ -75,26 +75,27 @@ class CIPilot:
         # check_once() treated every scan of an empty tree as "first
         # scan" and never reported files added to an empty project
         # (or re-added after everything was deleted).
-        self._snapshot: dict[str, tuple[float, int]] | None = None
+        self._snapshot: dict[str, tuple[int, int]] | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._check_lock = threading.Lock()
+        self._life_lock = threading.Lock()
         self.records: list[RunRecord] = []
         self.streak_green = 0
         self.streak_red = 0
         # test-file text cache: impacted_tests() used to re-read EVERY
         # test file on every change — keyed by (path, mtime, size) so
         # unchanged files are never re-read.
-        self._test_text_cache: dict[str, tuple[tuple[float, int], str]] = {}
+        self._test_text_cache: dict[str, tuple[tuple[int, int], str]] = {}
 
     # -- the file map -----------------------------------------------------------
 
-    def _walk_files(self):
+    def _walk_files(self, onerror=None):
         """Yield (abs_path, rel_posix) for every regular file under root,
         pruning _SKIP_DIRS before descending (symlinked dirs are not
         followed)."""
         root = str(self.root)
-        for dirpath, dirnames, filenames in os.walk(root):
+        for dirpath, dirnames, filenames in os.walk(root, onerror=onerror):
             dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
             rel_dir = os.path.relpath(dirpath, root)
             for fn in filenames:
@@ -103,19 +104,27 @@ class CIPilot:
                     os.path.join(rel_dir, fn).replace(os.sep, "/")
                 yield full, rel
 
-    def _scan(self) -> dict[str, tuple[float, int]]:
-        out: dict[str, tuple[float, int]] = {}
+    def _scan(self) -> dict[str, tuple[int, int]] | None:
+        """Snapshot (mtime_ns, size) per file, or None when the walk was
+        INCOMPLETE (a directory could not be listed): a partial scan
+        treated as truth made unreadable trees look like mass deletions
+        and fired spurious runs. Callers must retry, not diff vs. None."""
+        out: dict[str, tuple[int, int]] = {}
+        walk_errors: list[OSError] = []
         try:
-            for full, rel in self._walk_files():
+            for full, rel in self._walk_files(
+                    onerror=lambda e: walk_errors.append(e)):
                 try:
                     st = os.stat(full)
                 except OSError:
                     continue
                 if not os.path.isfile(full):
                     continue
-                out[rel] = (st.st_mtime, st.st_size)
+                out[rel] = (st.st_mtime_ns, st.st_size)
         except OSError:
-            pass
+            return None
+        if walk_errors:
+            return None
         return out
 
     def _test_text(self, rel: str) -> str:
@@ -124,7 +133,7 @@ class CIPilot:
         p = self.root / rel
         try:
             st = p.stat()
-            sig = (st.st_mtime, st.st_size)
+            sig = (st.st_mtime_ns, st.st_size)
         except OSError:
             return ""
         cached = self._test_text_cache.get(rel)
@@ -193,6 +202,8 @@ class CIPilot:
 
     def _check_once_locked(self) -> RunRecord | None:
         current = self._scan()
+        if current is None:
+            return None  # incomplete walk: snapshot stays, retry next tick
         if self._snapshot is not None:
             changed = sorted(
                 p for p, sig in current.items()
@@ -204,22 +215,33 @@ class CIPilot:
                 tests = self.impacted_tests(changed)
                 record = RunRecord(changed=changed[:50], tests=tests[:30],
                                    passed=True)
+                ran = False
                 if tests and self.runner is not None:
+                    ran = True
                     try:
                         ok, output = self.runner(tests[:30])
                     except Exception as e:   # a broken runner reports
                         ok, output = False, f"runner failed: {e}"
                     record.passed = bool(ok)
                     record.output = str(output)[:400]
+                elif tests:
+                    # Impacted tests exist but nothing ran them: NEVER a
+                    # green record/streak (the old default passed=True
+                    # claimed a pass for tests that never executed).
+                    record.passed = False
+                    record.output = ("impacted tests NOT run: "
+                                     "no runner configured")
                 self.records.append(record)
                 if len(self.records) > _MAX_RECORDS:
                     del self.records[:len(self.records) - _MAX_RECORDS]
                 if record.passed:
                     self.streak_green += 1
                     self.streak_red = 0
-                else:
+                elif ran:
                     self.streak_red += 1
                     self.streak_green = 0
+                # else: not-run record moves neither streak — it proved
+                # nothing either way.
                 self.log.append("ci.run",
                                 {"changed": record.changed[:10],
                                  "tests": record.tests[:10],
@@ -236,43 +258,55 @@ class CIPilot:
 
     def start(self) -> None:
         """Begin the watch loop in the background."""
-        if self._thread is not None:
-            return
-        # a FRESH stop event per loop: clearing the shared one revived a
-        # previous loop thread that stop() gave up joining (runner still
-        # busy after the 5 s join), leaving two watch loops running
-        self._stop = threading.Event()
-        stop = self._stop
-        with self._check_lock:
-            self._snapshot = self._scan()
-        self.log.append("ci.watch",
-                        {"root": str(self.root),
-                         "files": len(self._snapshot)}, actor="human")
+        with self._life_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            # a FRESH stop event per loop: clearing the shared one revived a
+            # previous loop thread that stop() gave up joining (runner still
+            # busy after the 5 s join), leaving two watch loops running
+            self._stop = threading.Event()
+            stop = self._stop
+            with self._check_lock:
+                snap = self._scan()
+                tries = 0
+                while snap is None and tries < 3:
+                    tries += 1
+                    snap = self._scan()
+                self._snapshot = snap if snap is not None else {}
+            self.log.append("ci.watch",
+                            {"root": str(self.root),
+                             "files": len(self._snapshot)}, actor="human")
 
-        def loop():
-            while not stop.is_set():
-                try:
-                    self.check_once()
-                except Exception:
-                    pass          # the pilot never dies mid-watch
-                stop.wait(self.poll)
+            def loop():
+                while not stop.is_set():
+                    try:
+                        self.check_once()
+                    except Exception:
+                        pass          # the pilot never dies mid-watch
+                    stop.wait(self.poll)
 
-        self._thread = threading.Thread(target=loop, name="ci:pilot",
-                                        daemon=True)
-        self._thread.start()
+            self._thread = threading.Thread(target=loop, name="ci:pilot",
+                                            daemon=True)
+            self._thread.start()
 
     def stop(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=5.0)
+        with self._life_lock:
+            self._stop.set()
+            t = self._thread
             self._thread = None
+        if t is not None:
+            t.join(timeout=5.0)
 
     def status(self) -> str:
-        last = self.records[-1] if self.records else None
+        with self._check_lock:
+            last = self.records[-1] if self.records else None
+            green, red, nrec = (self.streak_green, self.streak_red,
+                                len(self.records))
+            running = self._thread is not None and self._thread.is_alive()
         lines = [f"CI PILOT — watching {self.root} "
-                 f"({'running' if self._thread else 'stopped'})",
-                 f"  streaks: {self.streak_green} green · "
-                 f"{self.streak_red} red · {len(self.records)} run(s)"]
+                 f"({'running' if running else 'stopped'})",
+                 f"  streaks: {green} green · "
+                 f"{red} red · {nrec} run(s)"]
         if last:
             mark = "✓ green" if last.passed else "✗ RED"
             lines.append(f"  last: {mark} — changed "

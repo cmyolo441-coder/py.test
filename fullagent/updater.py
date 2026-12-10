@@ -60,7 +60,11 @@ def _main_version() -> str | None:
 
 def _binary_asset() -> str | None:
     if sys.platform.startswith("linux"):
-        return "fullagent-linux-x64"
+        # Only x86_64 Linux assets are published: handing an arm64 host
+        # the x64 binary replaced its executable with an unrunnable one.
+        return ("fullagent-linux-x64"
+                if platform.machine().lower() in ("x86_64", "amd64")
+                else None)
     if sys.platform == "darwin":
         return ("fullagent-darwin-arm64"
                 if platform.machine().lower() in ("arm64", "aarch64")
@@ -73,10 +77,14 @@ def _binary_asset() -> str | None:
 def _update_source() -> int:
     print(">> Source install — upgrading via pip "
           f"(git+{REPO})...")
-    r = subprocess.run(
-        [sys.executable, "-m", "pip", "install", "--upgrade",
-         f"git+{_GIT_URL}"],
-        check=False)
+    try:
+        r = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--upgrade",
+             f"git+{_GIT_URL}"],
+            check=False, timeout=600)
+    except subprocess.TimeoutExpired:
+        print("!! pip upgrade timed out after 600s", file=sys.stderr)
+        return 1
     if r.returncode != 0:
         print("!! pip upgrade failed", file=sys.stderr)
         return r.returncode or 1
@@ -84,31 +92,67 @@ def _update_source() -> int:
     return 0
 
 
-def _update_binary(asset: str, tag: str) -> int:
+def _update_binary(asset: str, tag: str, expected_size: int | None = None,
+                   expected_sha256: str | None = None) -> int:
     url = (f"https://github.com/{REPO}/releases/download/"
            f"{tag}/{asset}")
     target = os.path.realpath(sys.executable)
-    tmp = tempfile.NamedTemporaryFile(
-        prefix="fullagent-", dir=os.path.dirname(target) or ".",
-        delete=False)
-    tmp.close()
+    tmp_name: str | None = None
     try:
+        tmp = tempfile.NamedTemporaryFile(
+            prefix="fullagent-", dir=os.path.dirname(target) or ".",
+            delete=False)
+        tmp_name = tmp.name
+        tmp.close()
+        # Verify BEFORE replace: byte count + sha256 against the release
+        # metadata. A clean-EOF truncated/wrong body previously replaced
+        # the good binary with partial bytes (only mid-stream TCP drops
+        # were caught, via IncompleteRead).
+        import hashlib
+        import time
+        hasher = hashlib.sha256()
+        count = 0
+        deadline = time.monotonic() + 600
         req = urllib.request.Request(url, headers=_UA)
         with urllib.request.urlopen(req, timeout=60) as r, \
-                open(tmp.name, "wb") as f:
+                open(tmp_name, "wb") as f:
             while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("download exceeded 600s deadline")
                 chunk = r.read(1 << 20)
                 if not chunk:
                     break
                 f.write(chunk)
+                hasher.update(chunk)
+                count += len(chunk)
+            f.flush()
+            os.fsync(f.fileno())
+        if expected_size is not None and count != expected_size:
+            raise ValueError(
+                f"download size mismatch: got {count} bytes, "
+                f"release asset is {expected_size} bytes — refusing to install")
+        if expected_sha256 and hasher.hexdigest() != expected_sha256.lower():
+            raise ValueError(
+                "download sha256 mismatch — refusing to install")
         if sys.platform != "win32":
-            os.chmod(tmp.name, 0o755)
-        os.replace(tmp.name, target)
-    except Exception as e:  # noqa: BLE001 — any failure leaves old binary
+            os.chmod(tmp_name, 0o755)
+        os.replace(tmp_name, target)
+        tmp_name = None  # consumed by replace
+        # fsync the directory so the rename itself is durable.
         try:
-            os.unlink(tmp.name)
+            dfd = os.open(os.path.dirname(target) or ".", os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
         except OSError:
             pass
+    except Exception as e:  # noqa: BLE001 — any failure leaves old binary
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
         print(f"!! update failed: {e}", file=sys.stderr)
         return 1
     print(f">> Updated binary to {tag} — restart `fullagent` to use it.")
@@ -124,7 +168,8 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(sys, "frozen", False):
         # Binary installs track GitHub Releases.
         try:
-            tag = str(_latest_release().get("tag_name") or "")
+            release = _latest_release()
+            tag = str(release.get("tag_name") or "")
         except Exception as e:  # noqa: BLE001 — network/DNS/offline
             print(f"update: could not reach GitHub releases ({e})",
                   file=sys.stderr)
@@ -141,7 +186,25 @@ def main(argv: list[str] | None = None) -> int:
             if check_only:
                 print(f"installed: v{cur}   latest: {tag}  (update available)")
                 return 0
-            return _update_binary(asset, tag)
+            # Expected size/digest come from the release asset metadata —
+            # without them a truncated download cannot be detected, so
+            # refuse to replace the binary unverified.
+            meta = next((a for a in (release.get("assets") or [])
+                         if isinstance(a, dict) and a.get("name") == asset),
+                        None)
+            if meta is None:
+                print(f"update: release {tag} has no asset '{asset}' "
+                        "with verifiable metadata — refusing to update",
+                      file=sys.stderr)
+                return 1
+            digest = str(meta.get("digest") or "")
+            sha = digest.split(":", 1)[1] if digest.startswith("sha256:") \
+                else None
+            size = meta.get("size")
+            return _update_binary(
+                asset, tag,
+                expected_size=int(size) if isinstance(size, int) else None,
+                expected_sha256=sha or None)
     else:
         # Source installs track the main branch.
         try:

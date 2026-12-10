@@ -90,8 +90,11 @@ def _best_guess_context(text: str, old_string: str) -> str:
     lines = text.splitlines()
     if not lines:
         return "<file is empty>"
-    norm_old = _normalize_ws(old_string)
-    first = norm_old.split("\n")[0] if norm_old else ""
+    # First line of the RAW needle, normalized — normalizing the whole
+    # needle first collapses its newlines to spaces, after which
+    # split("\n")[0] is the entire needle, never the first line.
+    _raw_lines = old_string.splitlines()
+    first = _normalize_ws(_raw_lines[0]) if _raw_lines else ""
     best_i, best_r = 0, -1.0
     if first:
         # seq1 (the needle line) is fixed and SequenceMatcher caches its
@@ -258,6 +261,14 @@ def check_python_syntax(text: str) -> str | None:
 
 
 def _atomic_write(p: Path, text: str) -> None:
+    # Write THROUGH a symlink to its target: os.replace onto the link
+    # itself would replace the link with a regular file and leave the
+    # target unchanged (editing via a link silently edited nothing).
+    if p.is_symlink():
+        try:
+            p = p.resolve()
+        except OSError:
+            pass
     try:
         # mkstemp creates 0600; os.replace would then silently downgrade
         # an existing 0644/0755 source file. Keep the target's mode bits.

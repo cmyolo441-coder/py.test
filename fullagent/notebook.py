@@ -22,10 +22,16 @@ Public API::
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
 from .tools import Tool, RISK_CONFIRM, RISK_SAFE, _atomic_write_text, _checked, _clip
+
+# Serializes load→mutate→save cycles: parallel edits to DIFFERENT cells
+# of the same notebook used to lose one update (both read the same
+# original, last save won).
+_NB_LOCK = threading.Lock()
 
 CELL_TYPES = {"code", "markdown", "raw"}
 
@@ -56,6 +62,15 @@ def _load(path: str) -> dict:
     if not all(isinstance(c, dict) for c in nb["cells"]):
         raise ValueError("Not a valid nbformat notebook: every cell must "
                          "be an object")
+    # Cell sources must be str or list[str]: source=[1,2] used to crash
+    # read_notebook with TypeError in "".join() (direct API unguarded).
+    for c in nb["cells"]:
+        _src = c.get("source", [])
+        if not isinstance(_src, str) and not (
+                isinstance(_src, list)
+                and all(isinstance(s, str) for s in _src)):
+            raise ValueError("Not a valid nbformat notebook: cell source "
+                             "must be a string or list of strings")
     return nb
 
 
@@ -78,7 +93,9 @@ def _source_text(cell: dict) -> str:
     src = cell.get("source", [])
     if isinstance(src, str):
         return src
-    return "".join(src)
+    if isinstance(src, (list, tuple)):
+        return "".join(s if isinstance(s, str) else str(s) for s in src)
+    return str(src)
 
 
 def _source_lines(source: str | list[str]) -> list[str]:
@@ -134,42 +151,46 @@ def read_notebook(path: str) -> str:
 
 def edit_cell(path: str, index: int, new_source: str | list[str]) -> str:
     """Replace the source of cell ``index``. Metadata preserved."""
-    nb = _load(path)
-    index = _check_index(nb, index)
-    cell = nb["cells"][index]
-    cell["source"] = _source_lines(new_source)
-    if cell.get("cell_type") == "code":
-        cell["execution_count"] = None
-        cell["outputs"] = []
-    _save(path, nb)
-    return f"Edited cell {index}"
+    with _NB_LOCK:
+        nb = _load(path)
+        index = _check_index(nb, index)
+        cell = nb["cells"][index]
+        cell["source"] = _source_lines(new_source)
+        if cell.get("cell_type") == "code":
+            cell["execution_count"] = None
+            cell["outputs"] = []
+        _save(path, nb)
+        return f"Edited cell {index}"
 
 
 def insert_cell(path: str, index: int, cell_type: str,
                 source: str | list[str]) -> str:
     """Insert a new cell before ``index`` (``index`` may equal len(cells))."""
-    nb = _load(path)
-    index = _check_index(nb, index, allow_end=True)
-    nb["cells"].insert(index, _new_cell(cell_type, source))
-    _save(path, nb)
-    return f"Inserted {cell_type} cell at index {index}"
+    with _NB_LOCK:
+        nb = _load(path)
+        index = _check_index(nb, index, allow_end=True)
+        nb["cells"].insert(index, _new_cell(cell_type, source))
+        _save(path, nb)
+        return f"Inserted {cell_type} cell at index {index}"
 
 
 def delete_cell(path: str, index: int) -> str:
     """Delete cell ``index``."""
-    nb = _load(path)
-    index = _check_index(nb, index)
-    nb["cells"].pop(index)
-    _save(path, nb)
-    return f"Deleted cell {index}"
+    with _NB_LOCK:
+        nb = _load(path)
+        index = _check_index(nb, index)
+        nb["cells"].pop(index)
+        _save(path, nb)
+        return f"Deleted cell {index}"
 
 
 def add_cell(path: str, cell_type: str, source: str | list[str]) -> str:
     """Append a new cell at the end of the notebook."""
-    nb = _load(path)
-    nb["cells"].append(_new_cell(cell_type, source))
-    _save(path, nb)
-    return f"Appended {cell_type} cell at index {len(nb['cells']) - 1}"
+    with _NB_LOCK:
+        nb = _load(path)
+        nb["cells"].append(_new_cell(cell_type, source))
+        _save(path, nb)
+        return f"Appended {cell_type} cell at index {len(nb['cells']) - 1}"
 
 
 # ---------------------------------------------------------------------------

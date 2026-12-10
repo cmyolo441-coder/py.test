@@ -79,8 +79,21 @@ class SnapshotStore:
             p.parent.mkdir(parents=True, exist_ok=True)
             import threading
             tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-            tmp.write_bytes(zlib.compress(data, 6))
-            os.replace(tmp, p)  # atomic: a crash never leaves a torn blob
+            try:
+                # fsync the FILE before rename: a power loss could
+                # otherwise persist the rename with torn/zero content
+                # (get_blob would then silently return None forever).
+                with open(tmp, "wb") as fh:
+                    fh.write(zlib.compress(data, 6))
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, p)  # atomic: a crash never leaves a torn blob
+            except BaseException:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
             # fsync the DIRECTORY entry: without it a crash can lose the
             # rename itself, silently dropping a snapshot this store
             # exists to guarantee (Axiom A2: every mutation reversible)
@@ -116,12 +129,17 @@ class SnapshotStore:
         Directories are not snapshotted as content; only regular files.
         """
         manifest: dict[str, str | None] = {}
+        modes: dict[str, int] = {}
         for raw in paths:
             p = Path(raw).expanduser().resolve()
             key = str(p)
             if p.is_file():
                 try:
                     manifest[key] = self._put_file(p, key)
+                    try:
+                        modes[key] = p.stat().st_mode & 0o7777
+                    except OSError:
+                        pass
                 except OSError:
                     manifest[key] = None
             elif p.is_dir():
@@ -131,7 +149,11 @@ class SnapshotStore:
                 continue
             else:
                 manifest[key] = None
-        tree_bytes = json.dumps(manifest, sort_keys=True,
+        # Tree blob wraps paths+modes (load_tree unwraps; legacy flat
+        # manifests still load). Modes let materialise restore a deleted
+        # 0755 script as executable instead of the default 0644/0600.
+        tree_obj = {"paths": manifest, "modes": modes}
+        tree_bytes = json.dumps(tree_obj, sort_keys=True,
                                 ensure_ascii=False).encode("utf-8")
         tree_hash = self.put_blob(tree_bytes)
         return {"tree": tree_hash, "paths": manifest}
@@ -159,8 +181,11 @@ class SnapshotStore:
         self._stat_cache[key] = sig + (h,)
         return h
 
-    def load_tree(self, tree_hash: str) -> dict[str, str | None] | None:
-        """Load a tree manifest by its hash. None if it does not resolve."""
+    def load_tree(self, tree_hash: str) -> dict | None:
+        """Load a tree manifest by its hash. None if it does not resolve.
+
+        Returns the normalized wrapper ``{"paths": {...}, "modes": {...}}``
+        for both new (wrapped) and legacy (flat path->blob) manifests."""
         data = self.get_blob(tree_hash)
         if data is None:
             return None
@@ -168,7 +193,13 @@ class SnapshotStore:
             manifest = json.loads(data.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             return None
-        return manifest if isinstance(manifest, dict) else None
+        if not isinstance(manifest, dict):
+            return None
+        if isinstance(manifest.get("paths"), dict):
+            modes = manifest.get("modes")
+            return {"paths": manifest["paths"],
+                    "modes": modes if isinstance(modes, dict) else {}}
+        return {"paths": manifest, "modes": {}}
 
     def materialise(self, tree_hash: str) -> dict:
         """Restore the filesystem to a tree's state.
@@ -177,10 +208,12 @@ class SnapshotStore:
         as absent (None) are deleted if they now exist (they were created
         after the snapshot). Returns a summary dict.
         """
-        manifest = self.load_tree(tree_hash)
-        if manifest is None:
+        _wrapped = self.load_tree(tree_hash)
+        if _wrapped is None:
             return {"restored": 0, "removed": 0, "missing_blobs": 0,
                     "error": f"tree {tree_hash[:10]} does not resolve"}
+        manifest = _wrapped.get("paths") or {}
+        modes = _wrapped.get("modes") or {}
         restored = removed = missing = kept = 0
         for key, blob in manifest.items():
             p = Path(key)
@@ -221,10 +254,15 @@ class SnapshotStore:
                 import threading
                 tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.snap-tmp")
                 tmp.write_bytes(data)
-                # keep the current file's permissions (an executable
-                # script used to come back as a plain 0644 file)
+                # Mode from the manifest (snapshot-time) first — a DELETED
+                # 0755 script used to restore as 0644/0600 because only a
+                # still-existing file's mode was consulted. Legacy trees
+                # without modes fall back to the current file's mode.
                 try:
-                    if p.is_file():
+                    _mv = modes.get(key)
+                    if isinstance(_mv, int):
+                        os.chmod(tmp, _mv & 0o7777)
+                    elif p.is_file() and not p.is_symlink():
                         os.chmod(tmp, p.stat().st_mode & 0o7777)
                 except OSError:
                     pass
@@ -241,8 +279,8 @@ class SnapshotStore:
     def diff(self, tree_a: str, tree_b: str) -> dict:
         """Paths added / removed / modified going from tree A to tree B.
         A None entry means the path did not exist at snapshot time."""
-        a = self.load_tree(tree_a) or {}
-        b = self.load_tree(tree_b) or {}
+        a = (self.load_tree(tree_a) or {}).get("paths") or {}
+        b = (self.load_tree(tree_b) or {}).get("paths") or {}
         added = sorted(p for p in b
                        if b[p] is not None and a.get(p) is None)
         removed = sorted(p for p in a
@@ -285,8 +323,9 @@ class SnapshotStore:
             tree = snap.get("tree")
             if tree:
                 keep.add(tree)
-                manifest = self.load_tree(tree) or {}
-                keep.update(h for h in manifest.values() if h)
+                manifest = (self.load_tree(tree) or {}).get("paths") or {}
+                keep.update(h for h in manifest.values()
+                            if isinstance(h, str) and h)
         return keep
 
     def gc(self, log: EventLog) -> int:

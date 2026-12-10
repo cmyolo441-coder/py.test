@@ -36,9 +36,18 @@ _FILENAME_RE = re.compile(r"[^A-Za-z0-9_.-]")
 
 
 def _safe_session_id(session_id: Optional[str]) -> str:
-    sid = (session_id or "default").strip() or "default"
-    sid = _FILENAME_RE.sub("_", sid)
-    return sid[:64]
+    raw = (session_id or "default").strip() or "default"
+    sid = _FILENAME_RE.sub("_", raw)
+    # Sanitization/truncation collisions: "a/b", "a:b" and "a_b" all map
+    # to "a_b" (and ids differing only after char 64 collide) — distinct
+    # sessions would share one todo file. When sanitization changed the
+    # string (or it had to be truncated), disambiguate with a hash of the
+    # RAW id. Unchanged names keep their legacy filename.
+    if sid != raw or len(sid) > 60:
+        import hashlib
+        digest = hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:8]
+        sid = sid[:52].rstrip(".") + "-" + digest
+    return sid
 
 
 def _persist_path(session_id: Optional[str]) -> str:
@@ -63,7 +72,17 @@ class TodoManager:
             if isinstance(data, list):
                 self._todos = [self._normalize(t) for t in data
                                if isinstance(t, dict)]
+            else:
+                raise ValueError("todo file is not a list")
         except (OSError, ValueError):
+            # Quarantine a corrupt (but existing) file instead of letting
+            # the next save() silently overwrite the only copy with [].
+            try:
+                if os.path.isfile(path):
+                    import shutil
+                    shutil.copyfile(path, path + ".corrupt.bak")
+            except OSError:
+                pass
             self._todos = []
 
     def save(self) -> None:
@@ -77,7 +96,18 @@ class TodoManager:
             os.makedirs(TODOS_DIR, exist_ok=True)
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(self._todos, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp, path)
+            # fsync the directory so the rename itself is durable.
+            try:
+                dfd = os.open(TODOS_DIR, os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
         except (OSError, TypeError, ValueError):
             # persistence is best-effort; never break a tool call
             try:
@@ -124,13 +154,31 @@ class TodoManager:
 # The manager for module-level helpers; set by register() or on demand.
 _manager: Optional[TodoManager] = None
 _manager_lock = threading.Lock()
+# Per-session managers, keyed by sanitized session id. The old single
+# global meant EVERY agent in the process shared whichever manager
+# registered last: agent A's TodoWrite wrote into agent B's session file.
+_managers: Dict[str, TodoManager] = {}
 
 
-def _get_manager(session_id: Optional[str] = None) -> TodoManager:
+_UNSET = object()
+
+
+def _get_manager(session_id: Any = _UNSET) -> TodoManager:
+    """Per-session manager for an explicit session_id (None = the
+    "default" session); with NO argument, the legacy module-level
+    manager (latest registered agent) for get_todos()/panel helpers."""
     global _manager
     with _manager_lock:
+        if session_id is not _UNSET:
+            key = _safe_session_id(session_id)
+            mgr = _managers.get(key)
+            if mgr is None:
+                mgr = TodoManager(session_id)
+                _managers[key] = mgr
+            return mgr
         if _manager is None:
-            _manager = TodoManager(session_id)
+            _manager = TodoManager(None)
+            _managers[_safe_session_id(None)] = _manager
         return _manager
 
 
@@ -148,7 +196,8 @@ def todo_panel_lines() -> List[str]:
 # Tool handlers (must return str)
 # ---------------------------------------------------------------------------
 
-def _handle_todo_write(todos: Any = None, **kwargs: Any) -> str:
+def _handle_todo_write(todos: Any = None, _manager_obj: Any = None,
+                       **kwargs: Any) -> str:
     if not isinstance(todos, list):
         return "Error: 'todos' must be a list of todo objects."
     if not todos:
@@ -158,21 +207,30 @@ def _handle_todo_write(todos: Any = None, **kwargs: Any) -> str:
         if not isinstance(t, dict) or not (
                 "" if content is None else str(content)).strip():
             return "Error: every todo needs a non-empty 'content' string."
-    mgr = _get_manager()
+        _st = t.get("status")
+        if _st is not None and _st not in VALID_STATUSES:
+            return (f"Error: invalid todo status {_st!r} — must be one "
+                    f"of {', '.join(VALID_STATUSES)}.")
+    mgr = _manager_obj if _manager_obj is not None else _get_manager()
     mgr.set_todos(todos)
     return f"Updated todo list: {len(todos)} item(s).\n" + "\n".join(
         mgr.panel_lines())
 
 
-def _handle_todo_read(**kwargs: Any) -> str:
-    mgr = _get_manager()
+def _handle_todo_read(_manager_obj: Any = None, **kwargs: Any) -> str:
+    mgr = _manager_obj if _manager_obj is not None else _get_manager()
     lines = mgr.panel_lines()
     if not lines:
         return "No todos yet. Use TodoWrite to create a task list."
     return "\n".join(lines)
 
 
-def make_todo_write_tool() -> Tool:
+def make_todo_write_tool(manager: Any = None) -> Tool:
+    # Bind THIS agent's manager in a closure: tools registered on agent A
+    # must write A's session file even if agent B registers afterwards.
+    handler = (lambda todos=None, **kw: _handle_todo_write(
+        todos, _manager_obj=manager, **kw)) if manager is not None \
+        else _handle_todo_write
     return Tool(
         name="TodoWrite",
         description=(
@@ -202,11 +260,13 @@ def make_todo_write_tool() -> Tool:
             },
             "required": ["todos"],
         },
-        handler=_handle_todo_write,
+        handler=handler,
     )
 
 
-def make_todo_read_tool() -> Tool:
+def make_todo_read_tool(manager: Any = None) -> Tool:
+    handler = (lambda **kw: _handle_todo_read(_manager_obj=manager, **kw)) \
+        if manager is not None else _handle_todo_read
     return Tool(
         name="TodoRead",
         description=(
@@ -214,7 +274,7 @@ def make_todo_read_tool() -> Tool:
             "each item. Use before updating with TodoWrite."
         ),
         parameters={"type": "object", "properties": {}},
-        handler=_handle_todo_read,
+        handler=handler,
     )
 
 
@@ -227,11 +287,12 @@ def register(agent: Any) -> None:
     """
     global _manager
     session_id = getattr(agent, "session_id", None)
+    mgr = _get_manager(session_id)
     with _manager_lock:
-        _manager = TodoManager(session_id)
-    agent.todo_manager = _manager
-    agent.tools["TodoWrite"] = make_todo_write_tool()
-    agent.tools["TodoRead"] = make_todo_read_tool()
+        _manager = mgr  # legacy module-level helpers serve latest agent
+    agent.todo_manager = mgr
+    agent.tools["TodoWrite"] = make_todo_write_tool(mgr)
+    agent.tools["TodoRead"] = make_todo_read_tool(mgr)
 
 
 if __name__ == "__main__":

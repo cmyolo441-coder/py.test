@@ -75,13 +75,17 @@ class PermissionManager:
         self._mode = name
 
     # -- verdict ----------------------------------------------------------------
-    def allows(self, tool_name: str, risk: str = SAFE) -> bool:
+    def allows(self, tool_name: str, risk: str = "confirm") -> bool:
         """Return True if the tool may run without approval in the current mode.
 
         ``risk`` mirrors fullagent.tools.RISK_SAFE / RISK_CONFIRM:
         "safe" (read-only) vs. anything else (mutating / needs attention).
         A ``False`` result means the caller should either ask the user for
         approval or block the call, depending on the caller's UX.
+
+        The default risk is deliberately NOT "safe": a caller that omits
+        the risk of a real (mutating) tool must fail closed (ask/block),
+        not sail through every mode as if the tool were read-only.
         """
         mode = self._mode
         if mode == "bypassPermissions":

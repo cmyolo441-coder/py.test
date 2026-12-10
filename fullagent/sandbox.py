@@ -78,13 +78,12 @@ def _probe(argv: list[str]) -> bool:
 def _bwrap_usable() -> bool:
     if shutil.which("bwrap") is None:
         return False
-    # Minimal real bwrap invocation: ro-bind /usr, throwaway /tmp, run true.
-    return _probe(["bwrap",
-                   "--ro-bind", "/usr", "/usr",
-                   "--tmpfs", "/tmp",
-                   "--proc", "/proc",
-                   "--dev", "/dev",
-                   "true"])
+    # Probe with the REAL command builder, not a minimal hand-rolled argv:
+    # the minimal probe bound only /usr (no /lib64 etc. and no PATH), so on
+    # merged-usr hosts the dynamic loader itself was unresolvable, the
+    # probe failed, and every "sandboxed" run silently degraded to a plain
+    # unsandboxed shell even though the real bwrap command works fine.
+    return _probe(_build_bwrap_command("true", network=False))
 
 
 def _unshare_usable() -> bool:
@@ -190,6 +189,7 @@ def _build_bwrap_command(command: str, network: bool) -> list[str]:
     argv = [
         "bwrap",
         "--die-with-parent",
+        "--unshare-pid",
         "--ro-bind", "/usr", "/usr",
         "--tmpfs", "/tmp",
         "--proc", "/proc",
@@ -201,7 +201,16 @@ def _build_bwrap_command(command: str, network: bool) -> list[str]:
     if not network:
         argv.append("--unshare-net")
     argv += [
+        # Clear the inherited environment first: without --clearenv the
+        # sandboxed command inherits EVERY secret in the agent's env
+        # (API keys included) via bwrap's env passthrough.
+        "--clearenv",
         "--setenv", "PATH", "/usr/bin:/bin:/usr/sbin:/sbin",
+        "--setenv", "HOME", "/tmp",
+    ]
+    if os.environ.get("LANG"):
+        argv += ["--setenv", "LANG", os.environ["LANG"]]
+    argv += [
         "--chdir", "/tmp",
         "--", "sh", "-c", command,
     ]
@@ -235,6 +244,49 @@ def build_command(command: str,
 # Execution engine
 # ---------------------------------------------------------------------------
 
+# Env allowlist for sandboxed children. The child must NEVER inherit the
+# agent's full environment: untrusted code run "sandboxed" could simply
+# print every secret-named variable (API keys, tokens) into its output.
+_ENV_ALLOWLIST = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ",
+                  "TMPDIR", "FULLAGENT_HOME")
+
+# Hard cap on captured output per stream. Spooling to a temp file (not
+# communicate()) keeps a `yes`-style command from ballooning agent RAM
+# before any downstream clipping could apply.
+OUTPUT_CAP_BYTES = 4 * 1024 * 1024
+
+
+def _sandbox_env() -> dict[str, str]:
+    env = {k: os.environ[k] for k in _ENV_ALLOWLIST if k in os.environ}
+    env.setdefault("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+    return env
+
+
+def _read_capped(fh, cap: int = OUTPUT_CAP_BYTES) -> str:
+    """Read a spooled stream, keeping head+tail with a truncation note."""
+    try:
+        fh.flush()
+        size = fh.seek(0, os.SEEK_END)
+        if size <= cap:
+            fh.seek(0)
+            return fh.read().decode("utf-8", "replace")
+        head = cap // 2
+        fh.seek(0)
+        head_bytes = fh.read(head)
+        fh.seek(size - (cap - head))
+        tail_bytes = fh.read()
+        return (head_bytes.decode("utf-8", "replace")
+                + f"\n[... output truncated: {size} bytes total, "
+                  f"showing first {head} and last {cap - head} ...]\n"
+                + tail_bytes.decode("utf-8", "replace"))
+    except Exception:
+        return ""
+    finally:
+        try:
+            fh.close()
+        except Exception:
+            pass
+
 def run_sandboxed(command: str,
                   network: bool = False,
                   timeout: float = DEFAULT_TIMEOUT,
@@ -260,6 +312,7 @@ def run_sandboxed(command: str,
         "timed_out": False,
         "elapsed": 0.0,
         "error": None,
+        "warning": None,
     }
     if not command or not command.strip():
         result["error"] = "empty command"
@@ -276,6 +329,15 @@ def run_sandboxed(command: str,
     timeout = max(MIN_TIMEOUT, min(timeout, MAX_TIMEOUT))
     argv, used = build_command(command, network=network, backend=backend)
     result["sandbox"] = used
+    if not network and used == BACKEND_RLIMIT:
+        # No namespace backend usable: the command will run with FULL host
+        # network + filesystem access under rlimits only. Say so loudly in
+        # the result instead of letting "network=False" imply isolation
+        # that does not exist on this host.
+        result["warning"] = (
+            "network isolation requested but no namespace backend "
+            "(bwrap/unshare) is usable on this host — command runs under "
+            "rlimit ONLY (host network and filesystem NOT isolated)")
 
     preexec = None
     if os.name == "posix":
@@ -285,6 +347,9 @@ def run_sandboxed(command: str,
             result["error"] = f"invalid resource limit: {e}"
             return result
 
+    import tempfile
+    out_fh = tempfile.TemporaryFile()
+    err_fh = tempfile.TemporaryFile()
     try:
         proc = subprocess.Popen(
             argv,
@@ -292,20 +357,20 @@ def run_sandboxed(command: str,
             # a y/N prompt) used to grab the agent's TERMINAL — stealing
             # the user's keystrokes and hanging until the timeout.
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            # Spool output to temp files: communicate() buffered ALL of it
+            # in RAM first (a `yes` for 60s = gigabytes in the agent).
+            stdout=out_fh,
+            stderr=err_fh,
+            env=_sandbox_env(),
             preexec_fn=preexec,
             # Own process group, so a timeout can kill the whole tree.
             **({"start_new_session": True} if os.name == "posix" else {}),
         )
         try:
-            out, err = proc.communicate(timeout=timeout)
+            proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            # subprocess.run() only kills the direct child; backgrounded
-            # grandchildren (`cmd &`, shell wrappers) kept running.
+            # Kill the whole process group; backgrounded grandchildren
+            # (`cmd &`, shell wrappers) must not outlive the timeout.
             try:
                 from .tools import _own_group_pgid
                 pgid = _own_group_pgid(proc.pid)
@@ -319,29 +384,30 @@ def run_sandboxed(command: str,
                 except OSError:
                     pass
             try:
-                out, err = proc.communicate(timeout=5)
+                proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                for stream in (proc.stdout, proc.stderr):
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
                 try:
                     proc.wait(timeout=1)
                 except Exception:
                     pass
-                out, err = "", ""
             result["timed_out"] = True
-            result["stdout"] = out or ""
-            result["stderr"] = err or ""
             result["error"] = (f"timed out after {timeout:g}s "
                                f"(process killed)")
         else:
             result["returncode"] = proc.returncode
-            result["stdout"] = out or ""
-            result["stderr"] = err or ""
+        result["stdout"] = _read_capped(out_fh)
+        result["stderr"] = _read_capped(err_fh)
     except OSError as e:
         result["error"] = f"failed to start sandboxed process: {e}"
+        for fh in (out_fh, err_fh):
+            try:
+                fh.close()
+            except Exception:
+                pass
     finally:
         result["elapsed"] = time.time() - started
     return result
@@ -358,6 +424,8 @@ def _format_result(res: dict[str, Any]) -> str:
         f"timed_out: {res['timed_out']}",
         f"elapsed: {res['elapsed']:.2f}s",
     ]
+    if res.get("warning"):
+        lines.append(f"WARNING: {res['warning']}")
     if res["error"]:
         lines.append(f"error: {res['error']}")
     if res["stdout"]:

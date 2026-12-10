@@ -623,6 +623,8 @@ def _ask_yes_no(prompt: str, ui: Any) -> bool:
         return False
     if answer is None:
         return False
+    if isinstance(answer, bool):
+        return answer
     a = str(answer).strip().lower()
     return a in ("", "y", "yes")
 

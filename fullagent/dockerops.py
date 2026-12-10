@@ -76,11 +76,17 @@ def _run_docker(*args: str) -> str:
     Non-zero exits surface the real stderr instead of raising.
     """
     from .tools import _run_capture
+    # NUL bytes in operands raise ValueError from Popen (not OSError) —
+    # validate up front so handlers return a clean error. (Tab/newline
+    # are legitimate in --format templates, so only NUL is refused here;
+    # operand-level checks live in _bad_operand.)
+    if any("\x00" in str(a) for a in args):
+        return "error: invalid docker argument (null byte)"
     try:
         proc = _run_capture(["docker", *args], DOCKER_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         return f"error: docker {' '.join(args)} timed out after {DOCKER_TIMEOUT_S}s"
-    except OSError as e:
+    except (OSError, ValueError) as e:
         return f"error: failed to launch docker: {e}"
     from .tools import _clip
     out = _clip((proc.stdout or "").strip())
@@ -104,6 +110,8 @@ def _bad_operand(label: str, value: str) -> Optional[str]:
     command line. Refuse it."""
     if value.startswith("-"):
         return f"error: invalid {label} {value!r} (must not start with '-')"
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+        return f"error: invalid {label} {value!r} (control character)"
     return None
 
 
@@ -194,10 +202,11 @@ def _docker_logs(**kwargs) -> str:
         return bad
     try:
         tail = int(kwargs.get("tail", 50))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return "error: 'tail' must be an integer"
-    if tail < 1:
-        tail = 1
+    # Clamp above too: tail=10**12 went straight to docker --tail and
+    # buffered the container's entire log history into the agent.
+    tail = max(1, min(tail, 10000))
     out = _run_docker("logs", "--tail", str(tail), container)
     if out.startswith("error"):
         return out

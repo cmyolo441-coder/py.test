@@ -80,7 +80,14 @@ def _check_repo(cwd: str | None = None) -> str | None:
 
 
 def _cwd_or(cwd: Any) -> str | None:
-    cwd = (cwd or "").strip() if isinstance(cwd, str) else ""
+    # A non-string cwd (123 from a sloppy model) used to become None =
+    # process cwd, silently operating on the WRONG repo. Fail loudly:
+    # the tool wrapper converts this to an ERROR result.
+    if cwd is None:
+        return None
+    if not isinstance(cwd, str):
+        raise TypeError(f"cwd must be a string path, got {type(cwd).__name__}")
+    cwd = cwd.strip()
     return cwd or None
 
 

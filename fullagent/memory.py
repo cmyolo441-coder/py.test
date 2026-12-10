@@ -58,6 +58,11 @@ class Hippocampus:
         # rebuilding the strings from the fold each time is pure waste
         # when the log has not advanced.
         self._ctx_cache: tuple | None = None
+        # Archive dead-end cache: ((path, mtime_ns, size), {signatures}).
+        # The fold only sees the RAM window; dead-ends older than it were
+        # forgotten (and retried). Stat-keyed so the archive is rescanned
+        # only when it actually grows.
+        self._archive_sigs_cache: tuple | None = None
 
     # -- writes ------------------------------------------------------------
 
@@ -117,9 +122,13 @@ class Hippocampus:
             "cost_usd": float(cost_usd),
             "steps": int(steps),
         }
-        self.log.append("memory.episode", record)
+        # Dead-ends FIRST: a crash between the two appends used to leave
+        # an episode whose nested dead-ends were invisible to every read
+        # (reads scan only deadend.recorded folds) — the exact failures
+        # the episode was meant to teach were silently forgotten.
         for de in validated_dead_ends:
             self.log.append("deadend.recorded", de)
+        self.log.append("memory.episode", record)
         return record
 
     def record_dead_end(self, *, signature: str, reason: str,
@@ -148,6 +157,60 @@ class Hippocampus:
 
     # -- reads (pure folds, no LLM) -----------------------------------------
 
+    @staticmethod
+    def _is_blocking_dead_end(d) -> bool:
+        """Tentative/low-confidence dead-ends do not BLOCK; everything
+        else does. (The agent's own auto-recorder seals failures with
+        confidence="contextual" + scope="session" for an EXACT approach
+        signature — that must keep blocking identical retries, which is
+        the ledger's §14.3 purpose. Only explicitly tentative entries are
+        context-only. Legacy entries without confidence count as
+        blocking, matching the record-time default.)"""
+        if not isinstance(d, dict):
+            return False
+        conf = d.get("confidence")
+        if conf is None:
+            return True
+        return str(conf).strip().lower() not in (
+            "tentative", "low", "uncertain", "weak")
+
+    def _archive_dead_end_sigs(self) -> set[str]:
+        """Signatures of definitive dead-ends in the FULL archive —
+        the fold's RAM window forgets older ones. Stat-keyed cache:
+        rescanned only when the archive file actually changes."""
+        try:
+            path = self.log.archive_path
+            st = path.stat()
+            key = (str(path), st.st_mtime_ns, st.st_size)
+        except Exception:
+            return set()
+        cached = self._archive_sigs_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        sigs: set[str] = set()
+        try:
+            import json as _json
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if "deadend.recorded" not in line:
+                        continue
+                    try:
+                        d = _json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(d, dict) \
+                            or d.get("type") != "deadend.recorded":
+                        continue
+                    data = d.get("data") or {}
+                    if isinstance(data, dict) and self._is_blocking_dead_end(data):
+                        sig = str(data.get("signature", "")).strip()
+                        if sig:
+                            sigs.add(sig)
+        except OSError:
+            return set()
+        self._archive_sigs_cache = (key, sigs)
+        return sigs
+
     def is_dead_end(self, signature: str) -> bool:
         """Deterministic check (no LLM): is this signature in the ledger?
         Fold the log and scan State.dead_ends."""
@@ -161,7 +224,21 @@ class Hippocampus:
             # stripped query is the faithful comparison.)
             return False
         st = fold(self.log)
-        return any(d.get("signature") == signature for d in st.dead_ends)
+        if any(isinstance(d, dict) and d.get("signature") == signature
+               and self._is_blocking_dead_end(d) for d in st.dead_ends):
+            return True
+        # Legacy episodes sealed before the dead-end-first ordering may
+        # carry dead-ends ONLY nested inside the episode record.
+        for ep in st.episodes:
+            if not isinstance(ep, dict):
+                continue
+            for de in ep.get("dead_ends") or []:
+                if isinstance(de, dict) \
+                        and str(de.get("signature", "")).strip() == signature \
+                        and self._is_blocking_dead_end(de):
+                    return True
+        # Older than the RAM window: consult the archive signature set.
+        return signature in self._archive_dead_end_sigs()
 
     def recent_episodes(self, n: int = 5) -> list[dict]:
         """Return the last n episode records from the fold, newest first."""
@@ -256,7 +333,13 @@ class Hippocampus:
             for d in reversed(st.dead_ends):
                 if not isinstance(d, dict):
                     continue
-                sig = str(d.get("signature", ""))
+                if not self._is_blocking_dead_end(d):
+                    continue  # tentative entries don't block (see above)
+                # Clip the SIGNATURE too: it was inserted raw, so a
+                # signature containing a newline + fake instruction broke
+                # the line format (prompt injection via a recorded
+                # signature — reason/confidence were already clipped).
+                sig = _clip(str(d.get("signature", "")))
                 if sig in seen_sigs:
                     continue
                 if len(seen_sigs) >= self._MAX_DEAD_ENDS:

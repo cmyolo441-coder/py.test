@@ -76,7 +76,36 @@ def save(agent: Any, session_id: Optional[str] = None,
         sid = Path(str(sid)).name or "session"
         cfg = getattr(agent, "cfg", None)
         model_id = getattr(cfg, "model_id", "") if cfg is not None else ""
-        messages = list(getattr(agent, "messages", []) or [])[-MAX_MESSAGES:]
+        _all_msgs = list(getattr(agent, "messages", []) or [])
+        # Keep the system prompt (index 0) plus the newest tail: a plain
+        # last-N slice dropped the system prompt entirely past the cap.
+        if len(_all_msgs) > MAX_MESSAGES:
+            _first = _all_msgs[0] if isinstance(_all_msgs[0], dict) \
+                and _all_msgs[0].get("role") == "system" else None
+            if _first is not None and MAX_MESSAGES > 1:
+                messages = [_first] + _all_msgs[-(MAX_MESSAGES - 1):]
+            else:
+                messages = _all_msgs[-MAX_MESSAGES:]
+        else:
+            messages = _all_msgs
+        # One non-serializable message (bytes content etc.) must not void
+        # the WHOLE save: verify per-message and replace bad ones with a
+        # placeholder (pairing repair on resume handles the rest).
+        _safe_msgs: list = []
+        for _m in messages:
+            try:
+                json.dumps(_m)
+                _safe_msgs.append(_m)
+            except (TypeError, ValueError):
+                _ph: dict[str, Any] = {
+                    "role": _m.get("role", "user") if isinstance(_m, dict)
+                    else "user",
+                    "content": "[message omitted: not serializable]",
+                }
+                if isinstance(_m, dict) and _m.get("tool_call_id"):
+                    _ph["tool_call_id"] = _m["tool_call_id"]
+                _safe_msgs.append(_ph)
+        messages = _safe_msgs
         payload: dict[str, Any] = {
             "session_id": sid,
             "model_id": model_id,
@@ -141,14 +170,18 @@ def list_sessions(limit: int = 50) -> list[dict[str, Any]]:
             # whole listing for one stray file
             continue
         messages = data.get("messages") or []
+        if not isinstance(messages, list):
+            messages = []  # corrupt/hand-edited file: count 0, no crash
         entries.append({
             "id": data.get("session_id") or fp.stem,
-            "saved_at": data.get("saved_at") or "",
+            # Coerce to str: mixed saved_at types (int vs str across
+            # files) raised TypeError in sort and killed the listing.
+            "saved_at": str(data.get("saved_at") or ""),
             "model_id": data.get("model_id") or "",
             "msg_count": len(messages),
-            "preview": _last_user_preview(messages),
+            "preview": _last_user_preview(messages) if messages else "",
         })
-    entries.sort(key=lambda e: e["saved_at"], reverse=True)
+    entries.sort(key=lambda e: str(e["saved_at"]), reverse=True)
     return entries[:limit]
 
 
@@ -187,7 +220,8 @@ def resume_into(agent: Any, data: dict[str, Any]) -> str:
     Replaces ``agent.messages`` and ``agent.session_id`` (plus ``todos`` when
     present). Returns a one-line human-readable summary.
     """
-    messages = list(data.get("messages") or [])
+    _raw_msgs = data.get("messages")
+    messages = list(_raw_msgs) if isinstance(_raw_msgs, list) else []
     # Session files saved by older versions carry both "reasoning" and
     # "reasoning_content" on assistant turns; kios rejects that with
     # "duplicate field `reasoning_content`". Clean them on the way in.
@@ -223,6 +257,18 @@ def resume_into(agent: Any, data: dict[str, Any]) -> str:
                 log.session = sid
             except AttributeError:
                 pass
+        # Reseat session-scoped trackers (cost/checkpoints were bound to
+        # the startup session and would keep writing into its files).
+        try:
+            from . import costtrack as _costtrack
+            _costtrack.reseat_for_session(agent, sid)
+        except Exception:
+            pass
+        try:
+            from . import checkpoints as _checkpoints
+            _checkpoints.reseat_for_session(agent, sid)
+        except Exception:
+            pass
     todos = data.get("todos")
     if todos is not None:
         try:

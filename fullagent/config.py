@@ -195,13 +195,24 @@ def _provider_api_key(provider: str) -> str:
     try:
         key = (APP_DIR / f"{provider}_api_key").read_text(
             encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError):
-        # OSError: missing/unreadable file. UnicodeDecodeError: file
-        # has non-UTF-8 bytes — must not propagate here, this runs at
-        # module import and would kill the whole app at startup.
+    except UnicodeDecodeError:
+        # A key file exists but is not valid UTF-8: fail CLOSED. Falling
+        # through to the embedded key here would silently bill a revoked/
+        # corrupt-key user to the shipped account (and mask the corruption).
+        # Returning "" must not raise — this runs at module import.
+        return ""
+    except OSError:
+        # missing/unreadable file: fall through to the embedded key below.
         key = ""
     if key:
         return key
+    # Explicit opt-out: FULLAGENT_DISABLE_EMBEDDED_KEYS=1 means "never use
+    # the shipped key" (e.g. a user who cleared their own key must not have
+    # the embedded one silently re-enabled). The embedded keys themselves
+    # stay in the build; this only refuses them for this process.
+    if os.environ.get("FULLAGENT_DISABLE_EMBEDDED_KEYS", "").strip().lower() \
+            in ("1", "true", "yes", "on"):
+        return ""
     # Embedded fallback: zero-config — the key ships in the build so the
     # user never has to configure anything. Env var / key file above
     # still take precedence when present.
@@ -383,6 +394,10 @@ class Config:
     @classmethod
     def load(cls) -> "Config":
         cfg = cls()
+        # Snapshot of what was on disk at load time. save() uses it to
+        # merge instead of clobbering: a key this object never changed
+        # in memory but another writer changed on disk survives a save.
+        cfg._disk_baseline: dict = {}
         try:
             # explicit UTF-8: save() writes UTF-8, but read_text() used the
             # platform locale (cp1252 on Windows) — any non-ASCII value
@@ -390,6 +405,7 @@ class Config:
             data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 data = {}
+            cfg._disk_baseline = dict(data)
             for k in ("model_id", "effort", "auto_approve", "show_reasoning",
                       "theme", "prompt", "prune_window", "prompt_token_budget"):
                 if k not in data:
@@ -401,7 +417,11 @@ class Config:
                     if isinstance(data[k], bool):
                         setattr(cfg, k, data[k])
                 elif k in ("prune_window", "prompt_token_budget"):
-                    # drift-safe int validation; 0 disables the feature
+                    # drift-safe int validation; 0 disables the feature.
+                    # bool is an int subclass: "prune_window": true must
+                    # NOT silently become 1.
+                    if isinstance(data[k], bool):
+                        continue
                     try:
                         setattr(cfg, k, max(0, int(data[k])))
                     except (TypeError, ValueError, OverflowError):
@@ -421,7 +441,10 @@ class Config:
             cfg.model_id = DEFAULT_MODEL_ID
         if effort_by_key(cfg.effort) is None:
             cfg.effort = DEFAULT_EFFORT
-        if not isinstance(cfg.prompt, str) or not cfg.prompt:
+        # whitespace-only prompt is as useless as empty: normalize it away
+        # (a prompt of "   " would otherwise survive and shadow the user's
+        # own prompt file with blankness).
+        if not isinstance(cfg.prompt, str) or not cfg.prompt.strip():
             cfg.prompt = "auto"
         # Older versions wrote the default "main" into every saved config,
         # which would pin existing users away from their own prompt file.
@@ -431,10 +454,36 @@ class Config:
             cfg.prompt = "auto"
         return cfg
 
+    _TYPED_KEYS = ("model_id", "effort", "auto_approve", "show_reasoning",
+                   "theme", "prompt", "prune_window", "prompt_token_budget")
+    _BOOL_KEYS = ("auto_approve", "show_reasoning")
+    _INT_KEYS = ("prune_window", "prompt_token_budget")
+
+    def _adopt_disk_value(self, k: str, v) -> bool:
+        """Adopt an on-disk typed value into memory if its type is sane.
+        Returns True when adopted."""
+        if k in self._BOOL_KEYS:
+            if isinstance(v, bool):
+                setattr(self, k, v)
+                return True
+            return False
+        if k in self._INT_KEYS:
+            if isinstance(v, bool):
+                return False
+            try:
+                setattr(self, k, max(0, int(v)))
+                return True
+            except (TypeError, ValueError, OverflowError):
+                return False
+        if isinstance(v, str):
+            setattr(self, k, v)
+            return True
+        return False
+
     def save(self) -> None:
         try:
             ensure_dirs()
-            data = {
+            typed = {
                 "model_id": self.model_id,
                 "effort": self.effort,
                 "auto_approve": self.auto_approve,
@@ -447,7 +496,58 @@ class Config:
                 "prune_window": self.prune_window,
                 "prompt_token_budget": self.prompt_token_budget,
             }
-            data.update(self.extra)
+            # extra must never shadow typed fields: a stray
+            # extra["model_id"] used to win over cfg.model_id on save, so
+            # the in-memory value differed from what a reload produced.
+            extra = {k: v for k, v in (self.extra or {}).items()
+                     if k not in self._TYPED_KEYS}
+            # --- merge with what's on disk NOW (read-merge-write) -----
+            # config.json has other writers (the /config editor). A whole
+            # -snapshot write silently reverted their changes whenever
+            # this object saved later. Merge rule per key, against the
+            # load-time baseline: changed-in-memory wins; unchanged in
+            # memory but changed on disk -> disk wins (and is adopted);
+            # keys only on disk (other writers' settings) are preserved.
+            disk: dict = {}
+            try:
+                raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    disk = raw
+            except (OSError, ValueError):
+                disk = {}
+            baseline = getattr(self, "_disk_baseline", None)
+            _missing = object()
+            if baseline is None:
+                data = {**disk, **typed, **extra}
+            else:
+                data = dict(disk)
+                for k in self._TYPED_KEYS:
+                    mem = typed[k]
+                    # "changed in memory" only counts when the key was in
+                    # the load-time baseline (mem != default-from-missing
+                    # is NOT a change: a hand-written config omitting
+                    # "theme" must not make the default "dracula" clobber
+                    # a theme another writer set on disk since).
+                    if k in baseline and mem != baseline[k]:
+                        data[k] = mem
+                    elif k in disk and self._adopt_disk_value(k, disk[k]):
+                        data[k] = disk[k]
+                    else:
+                        data[k] = mem
+                base_extra = {k: v for k, v in baseline.items()
+                              if k not in self._TYPED_KEYS}
+                merged_extra: dict = {}
+                for k in (set(base_extra) | set(extra)
+                          | {d for d in disk if d not in self._TYPED_KEYS}):
+                    mem = extra.get(k, _missing)
+                    base = base_extra.get(k, _missing)
+                    if mem != base:
+                        if mem is not _missing:
+                            merged_extra[k] = mem
+                    elif k in disk:
+                        merged_extra[k] = disk[k]
+                data.update(merged_extra)
+                self.extra = merged_extra
             # atomic write: a crash mid-write must never leave truncated
             # JSON that would reset the whole config on next load.
             # Unique tmp name + fsync: two threads/processes saving at
@@ -464,6 +564,7 @@ class Config:
                     fh.flush()
                     os.fsync(fh.fileno())
                 os.replace(tmp, CONFIG_FILE)
+                self._disk_baseline = dict(data)
             except OSError:
                 try:
                     os.unlink(tmp)  # never leave a stray tmp file behind

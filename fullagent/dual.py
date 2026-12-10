@@ -209,12 +209,22 @@ class DualProcess:
                         {"system": 2, "cached": False,
                          "confidence": round(conf, 3),
                          "escalated": True})
-        slow = self.slow_fn(question)
+        # Slow path guarded like the fast path: an exception here used to
+        # propagate raw out of ask() (after the escalation was logged).
+        try:
+            slow = self.slow_fn(question)
+        except Exception as e:  # noqa: BLE001 — escalate != crash
+            _log.warning("dual slow path failed: %s: %s",
+                         type(e).__name__, e)
+            slow = f"ERROR: slow path failed: {type(e).__name__}: {e}"
         slow = slow if isinstance(slow, str) else str(slow or "")
-        if slow.strip():
-            # never cache an empty deep answer as "verified"
+        if slow.strip() and not slow.startswith("ERROR:"):
+            # never cache an empty/failed deep answer as "verified"
             self._cache_put(key, (slow, time.time(), True))
-        return RouteDecision2(2, slow, max(conf, 0.8),
+        # Confidence is the MEASURED fast-path confidence — never an
+        # invented floor (max(conf, 0.8) reported certainty nobody had,
+        # even for an empty slow answer).
+        return RouteDecision2(2, slow, conf,
                               "escalated: fast confidence "
                               f"{conf:.2f} < bar {self.bar:.2f}",
                               elapsed_ms=int((time.monotonic() - t0)

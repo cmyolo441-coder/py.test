@@ -118,7 +118,26 @@ def collect(
         return ""
     text = "\n\n".join(blocks)
     if limit and len(text) > limit:
-        text = text[:max(0, limit - 20)].rstrip() + "\n… (truncated)"
+        # Truncate WEAKEST first: blocks are ordered global → ancestors →
+        # cwd (strongest LAST = nearest project). The old head-slice kept
+        # the weakest global file and amputated the nearest project's
+        # rules — the exact precedence this module promises to invert.
+        _dropped = False
+        while len(blocks) > 1 and len("\n\n".join(blocks)) > limit:
+            blocks.pop(0)
+            _dropped = True
+        text = "\n\n".join(blocks)
+        if len(text) > limit:
+            # Single strongest block still too long: keep its HEAD with
+            # the suffix marker (within-file direction is arbitrary; the
+            # precedence fix above protects the strongest FILE).
+            marker = "\n… (truncated)"
+            keep = max(0, limit - len(marker))
+            text = text[:keep].rstrip() + marker
+        elif _dropped:
+            _suffix = "\n… (truncated)"
+            if len(text) + len(_suffix) <= limit:
+                text += _suffix
     return text
 
 
@@ -187,11 +206,13 @@ def _selftest() -> None:
         target.write_text("nearest rule: spaces\n", encoding="utf-8")
         assert "spaces" in collect(nested, user_dir=user)
 
-        # the cap is real
+        # the cap is real (weakest-first: global/project blocks dropped,
+        # strongest nearest block's tail kept with a truncation marker)
         target.write_text("x" * 5000, encoding="utf-8")
         capped = collect(nested, user_dir=user, limit=1200)
         assert len(capped) <= 1200, len(capped)
-        assert capped.endswith("(truncated)")
+        assert "(truncated)" in capped, capped[:80]
+        assert "user-wide rule" not in capped
 
         assert describe(nested, user_dir=user)
 

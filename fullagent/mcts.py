@@ -119,6 +119,18 @@ class TreeSearch:
             it += 1
             try:
                 node = root
+                # Replenish the root's untried set when exhausted: the
+                # initial capped sample permanently EXCLUDED every
+                # unsampled strategy for item 0 from the tree. Resample
+                # (excluding strategies already expanded at the root);
+                # fall back to the full remaining set if the resample
+                # happens to miss them all again.
+                if not root.untried:
+                    _tried0 = {c.assignment.get(0) for c in root.children}
+                    _fresh = [mv for mv in capped_moves(0)
+                              if mv[1] not in _tried0]
+                    root.untried = _fresh or [
+                        (0, s) for s in strategies if s not in _tried0]
 
                 # SELECT — descend fully-expanded nodes by UCB1
                 while not node.untried and node.children:

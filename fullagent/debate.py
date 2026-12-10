@@ -38,7 +38,7 @@ from ._foundation import get_logger
 
 _log = get_logger("debate")
 
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)  # unicode-aware (was ASCII)
 _TRUST_MIN, _TRUST_MAX = 0.05, 0.95
 _TRUST_RATE = 0.25          # exponential update rate
 _CLUSTER_THRESHOLD = 0.45   # cosine similarity for same-cluster
@@ -322,7 +322,9 @@ class DebateTournament:
         if verdict_model not in winners:
             # confirming an off-cluster model: credit just that model
             winners = {verdict_model}
-        for m in self.models:
+        # Unique models only: a duplicated model id in self.models used
+        # to get the trust update applied once per duplicate entry.
+        for m in dict.fromkeys(self.models):
             self._update(m, won=(m in winners))
         return dict(self.trust)
 
@@ -338,7 +340,7 @@ class DebateTournament:
             if dissent_model in ids:
                 winners = ids
                 break
-        for m in self.models:
+        for m in dict.fromkeys(self.models):
             self._update(m, won=(m in winners))
         return dict(self.trust)
 

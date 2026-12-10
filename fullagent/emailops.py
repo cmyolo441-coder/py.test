@@ -82,12 +82,26 @@ def _clear_config_cache() -> None:
 
 
 def _valid_email(addr: str) -> bool:
-    """Minimal validation: non-empty and contains @ with something on both sides."""
+    """Validation: a bare addr-spec — no whitespace/control, no display
+    name or angle brackets, no list separators or trailing junk.
+
+    The old split-at-@ check accepted "a@b.com>", "a b@example.com" and
+    "a@b.com," verbatim (they then went into headers/recipient lists)."""
     if not isinstance(addr, str):
         return False
-    if "\r" in addr or "\n" in addr:  # header injection / EmailMessage ValueError
+    if "\r" in addr or "\n" in addr:  # reject even trailing CRLF (pre-strip)
         return False
-    parts = addr.strip().split("@")
+    s = addr.strip()
+    if not s or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F
+                    for c in s):
+        return False
+    if any(c in s for c in '<>",;()[]\\'):
+        return False
+    from email.utils import parseaddr
+    _name, parsed = parseaddr(s)
+    if parsed != s:
+        return False
+    parts = s.split("@")
     return len(parts) == 2 and bool(parts[0]) and bool(parts[1])
 
 
@@ -136,11 +150,18 @@ def send_email(to: Any, subject: str, body: str,
     if isinstance(subject, str) and ("\r" in subject or "\n" in subject):
         return "ERROR: subject must not contain newline characters"
 
-    msg = EmailMessage()
-    msg["From"] = from_addr
-    msg["To"] = ", ".join(recipients)
-    msg["Subject"] = subject or ""
-    msg.set_content(body or "")
+    # Construction INSIDE a guard: EmailMessage header assignment /
+    # set_content can raise (e.g. lone surrogates from provider JSON in
+    # the body) — that used to escape send_email despite its
+    # never-raises contract.
+    try:
+        msg = EmailMessage()
+        msg["From"] = from_addr
+        msg["To"] = ", ".join(recipients)
+        msg["Subject"] = subject or ""
+        msg.set_content(body or "")
+    except Exception as e:  # noqa: BLE001
+        return f"ERROR: could not build email: {type(e).__name__}: {e}"
 
     try:
         with smtplib.SMTP(host, port, timeout=SMTP_TIMEOUT) as smtp:

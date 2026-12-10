@@ -92,11 +92,45 @@ def _resolve(path: str) -> Path:
 
 def _resolve_under(path: str, base: str | Path) -> Path:
     """Like _resolve but against an explicit base directory (used by
-    apply_patch, which honors the live-shell session cwd)."""
-    p = validate_path(path)
-    if not p.is_absolute():
-        p = Path(base) / p
-    return p
+    apply_patch, which honors the live-shell session cwd).
+
+    The base join MUST happen before validate_path: validate_path
+    absolutizes relative paths against the PROCESS cwd (Path.resolve),
+    which made the `if not p.is_absolute()` branch dead and sent every
+    relative patch path to the process cwd instead of the live-shell cwd.
+    """
+    raw = Path(str(path)).expanduser()
+    if not raw.is_absolute():
+        raw = Path(base) / raw
+    return validate_path(str(raw))
+
+
+def _resolve_preserve_final(path: str) -> Path:
+    """Resolve a path for delete/move WITHOUT resolving the final component.
+
+    validate_path()->resolve() follows a final-component symlink to its
+    TARGET — so delete_path(link_to_dir) deleted the target TREE and left
+    a dangling link (the `not p.is_symlink()` guard could never fire on a
+    fully-resolved path). Here only the parent is resolved; the final
+    component stays lexical, so the operation acts on the link itself.
+    Traversal/NUL/empty validation still runs via validate_path first.
+    """
+    validate_path(path)  # validation only (traversal, NUL, empty)
+    raw = Path(str(path)).expanduser()
+    if not raw.is_absolute():
+        raw = Path.cwd() / raw
+    raw = Path(os.path.normpath(str(raw)))
+    if not raw.name or raw.name in (".", ".."):
+        raise ValueError(f"invalid path: {path!r}")
+    return raw.parent.resolve(strict=False) / raw.name
+
+
+def _checked_preserve_final(path: str) -> tuple[Path | None, str | None]:
+    """_resolve_preserve_final without exceptions: (path, None) | (None, err)."""
+    try:
+        return _resolve_preserve_final(path), None
+    except Exception as e:
+        return None, f"ERROR: invalid path: {e}"
 
 
 def _checked(path: str) -> tuple[Path | None, str | None]:
@@ -114,6 +148,31 @@ def _checked_under(path: str, base: str | Path,
         return _resolve_under(path, base), None
     except Exception as e:
         return None, f"ERROR: invalid path: {e}"
+
+
+def _coerce_bool(value: Any, name: str,
+                 default: bool = False) -> tuple[bool | None, str | None]:
+    """Coerce a model-supplied boolean argument.
+
+    Providers routinely emit booleans as STRINGS ("true"/"false") — and
+    bool("false") is True, which made replace_all="false" replace EVERY
+    occurrence and preview_only="false" silently preview. Accept real
+    bools, 0/1, and common string forms; anything else is an ERROR the
+    caller returns (never a guess). None means "use the default"."""
+    if isinstance(value, bool):
+        return value, None
+    if value is None:
+        return default, None
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes", "y", "on"):
+            return True, None
+        if low in ("false", "0", "no", "n", "off", ""):
+            return False, None
+        return None, f"ERROR: {name} must be a boolean, got {value!r}"
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value), None
+    return None, f"ERROR: {name} must be a boolean, got {value!r}"
 
 
 def _coerce_int(value: Any, name: str, default: int, lo: int,
@@ -308,15 +367,26 @@ def _read_text_exact(p: "Path | str") -> str:
 def _match_eol(text: str, old: str, new: str) -> tuple[str, str]:
     """Adapt an LF-only old/new pair to a CRLF file (models practically
     never emit "\r"), so the match and the inserted text both use the
-    file's own line endings."""
-    if ("\r\n" in text and isinstance(old, str) and isinstance(new, str)
-            and "\n" in old and "\r" not in old
-            and text.count(old) == 0):
+    file's own line endings.
+
+    The new_string adaptation applies whenever the file's DOMINANT ending
+    is CRLF and new contains bare LFs — including single-line old_matches,
+    where splicing a multi-line LF replacement into a CRLF file used to
+    produce mixed endings (b'x\\ny\\r\\n')."""
+    if not (isinstance(old, str) and isinstance(new, str)):
+        return old, new
+    crlf_count = text.count("\r\n")
+    if not crlf_count:
+        return old, new
+    if crlf_count <= (text.count("\n") - crlf_count):
+        return old, new  # LF-dominant (mixed) file: leave endings alone
+    adapted_new = (new.replace("\r\n", "\n").replace("\n", "\r\n")
+                   if "\n" in new else new)
+    if "\n" in old and "\r" not in old and text.count(old) == 0:
         crlf_old = old.replace("\n", "\r\n")
         if crlf_old in text:
-            return crlf_old, new.replace("\r\n", "\n").replace(
-                "\n", "\r\n")
-    return old, new
+            return crlf_old, adapted_new
+    return old, adapted_new
 
 
 def _atomic_write_text(p: Path, text: str) -> None:
@@ -346,7 +416,16 @@ def _atomic_write_text(p: Path, text: str) -> None:
         except OSError:
             pass
         raise
-    os.replace(tmp, p)
+    try:
+        os.replace(tmp, p)
+    except BaseException:
+        # os.replace failure used to leak the temp file (cleanup above
+        # only covered write/chmod).
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 _READ_WHOLE_MAX_BYTES = 2_000_000
@@ -427,7 +506,13 @@ def read_file(path: str, offset: int = 1, limit: int = 200) -> str:
         # Big file: stream just the requested window. This used to return
         # "file is very large; use offset/limit" — but offset/limit were
         # refused just the same, so a big log could never be read at all.
-        return _read_window_streaming(p, offset, limit, st.st_size)
+        result = _read_window_streaming(p, offset, limit, st.st_size)
+        # Record the filestat baseline on success too: the streaming
+        # branch used to return early, defeating the stale-change warning
+        # for exactly the big files that need it.
+        if not result.startswith("ERROR:"):
+            filestat.note_read(None, str(p))
+        return result
     try:
         text = p.read_text(encoding="utf-8", errors="replace")
     except OSError as e:
@@ -561,6 +646,14 @@ def edit_file(path: str, old_string: str, new_string: str,
     if not isinstance(new_string, str):
         return (f"ERROR: new_string must be a string, got "
                 f"{type(new_string).__name__}")
+    # String booleans ("false") are truthy — coerce BEFORE any use so
+    # replace_all="false" cannot replace every occurrence.
+    replace_all, err = _coerce_bool(replace_all, "replace_all", False)
+    if err:
+        return err
+    preview_only, err = _coerce_bool(preview_only, "preview_only", False)
+    if err:
+        return err
     # Worker 8/20 (512s incident): if the file changed since the agent last
     # read it, say so plainly instead of failing with a cryptic
     # "old_string not found".
@@ -697,13 +790,15 @@ def copy_path(src: str, dst: str) -> str:
 
 def move_path(src: str, dst: str) -> str:
     """Move/rename a file or directory. Never raises."""
-    s, err = _checked(src)
+    # Preserve-final resolution: moving a symlink moves the LINK, not its
+    # target (and leaves the target untouched).
+    s, err = _checked_preserve_final(src)
     if err:
         return err
-    d, err = _checked(dst)
+    d, err = _checked_preserve_final(dst)
     if err:
         return err
-    if not s.exists():
+    if not s.exists() and not s.is_symlink():
         return f"ERROR: source not found: {s}"
     try:
         d.parent.mkdir(parents=True, exist_ok=True)
@@ -715,7 +810,9 @@ def move_path(src: str, dst: str) -> str:
 
 def delete_path(path: str) -> str:
     """Delete a file or directory permanently. Never raises."""
-    p, err = _checked(path)
+    # Preserve-final resolution: deleting a symlink removes the LINK only,
+    # never the target tree it points at.
+    p, err = _checked_preserve_final(path)
     if err:
         return err
     if not p.exists() and not p.is_symlink():
@@ -1513,41 +1610,103 @@ def apply_patch(patch: str) -> str:
         return ("ERROR: no hunks found — expected '@@' headers "
                 "(unified diff format)")
     # -- resolve + validate every target path BEFORE touching anything -----
-    targets: list[tuple[dict, Path, bool]] = []  # (section, path, deleted)
+    # (section, src, dst, deleted). A rename section (old != new, neither
+    # /dev/null) reads the OLD path, writes the NEW path, and unlinks the
+    # old only after the write succeeds — selecting the new path (the old
+    # behavior) failed every real rename diff with a context mismatch.
+    targets: list[tuple[dict, Path, Path, bool]] = []
     for s in sections:
         old_null = s["old_name"] == "/dev/null"
         new_null = s["new_name"] == "/dev/null"
-        name = s["new_name"] if not new_null else s["old_name"]
-        if not name or name == "/dev/null":
+        src_name = None if old_null else s["old_name"]
+        dst_name = None if new_null else s["new_name"]
+        if src_name is None and dst_name is None:
             return "ERROR: patch section has no usable file path"
-        p, err = _checked_under(name, base)
-        if err:
-            return err  # path traversal / absolute escape blocked here
-        targets.append((s, p, new_null and not old_null))
+        src_p = dst_p = None
+        if src_name is not None:
+            src_p, err = _checked_under(src_name, base)
+            if err:
+                return err  # path traversal / absolute escape blocked here
+        if dst_name is not None:
+            dst_p, err = _checked_under(dst_name, base)
+            if err:
+                return err
+        targets.append((s, src_p or dst_p, dst_p or src_p,
+                        new_null and not old_null))
     # -- apply ---------------------------------------------------------------
     # Phase 1 computes EVERY file's new content; phase 2 writes. Applying
     # file-by-file meant a hunk mismatch in the 3rd file returned an ERROR
     # after files 1-2 had already been rewritten — a half-applied patch
     # the caller was told had failed (and a retry then double-applied).
-    planned: list[tuple[Path, str, "str | None"]] = []  # (path, old, new)
-    for s, p, deleted in targets:
-        if deleted:
-            planned.append((p, "", None))
-            continue
-        try:
-            if p.exists():
-                raw = p.read_bytes()
+    # Sections targeting the SAME file are grouped: later sections apply
+    # to the evolving planned text, not the original on-disk content
+    # (computing each from disk silently lost all but the last section).
+    # Original bytes of every touched file are backed up in memory so a
+    # phase-2 write failure rolls back instead of half-applying.
+    planned: list[dict] = []
+    planned_idx: dict[Path, int] = {}
+    for s, src, dst, deleted in targets:
+        p = dst
+        if dst in planned_idx:
+            entry = planned[planned_idx[dst]]
+            old_text = entry["new"] or ""
+            report_old = entry["report_old"]
+        else:
+            try:
+                if src.exists():
+                    raw = src.read_bytes()
+                    try:
+                        old_text = raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        # errors="replace" + rewrite would silently corrupt
+                        # every non-UTF-8 byte in the file
+                        return (f"ERROR: {src} is not valid UTF-8 text; "
+                                "refusing to patch (lossy rewrite would "
+                                "corrupt it)")
+                else:
+                    raw = None
+                    old_text = ""
+            except OSError as e:
+                return f"ERROR: cannot read {src}: {e}"
+            report_old = old_text
+            if dst != src and dst.exists():
+                return (f"ERROR: rename destination already exists: {dst} "
+                        "— refusing to overwrite it with {src}".format(
+                            src=src))
+            src_backup = raw
+            if dst != src:
                 try:
-                    old_text = raw.decode("utf-8")
-                except UnicodeDecodeError:
-                    # errors="replace" + rewrite would silently corrupt
-                    # every non-UTF-8 byte in the file
-                    return (f"ERROR: {p} is not valid UTF-8 text; refusing "
-                            "to patch (lossy rewrite would corrupt it)")
+                    dst_backup = dst.read_bytes() if dst.exists() else None
+                except OSError as e:
+                    return f"ERROR: cannot read {dst}: {e}"
             else:
-                old_text = ""
-        except OSError as e:
-            return f"ERROR: cannot read {p}: {e}"
+                dst_backup = raw
+            entry = {"dst": dst, "src": src, "report_old": report_old,
+                     "new": old_text, "dst_backup": dst_backup,
+                     "src_backup": src_backup}
+            planned_idx[dst] = len(planned)
+            planned.append(entry)
+        if deleted:
+            # Validate deletion hunks against the CURRENT (evolving)
+            # content: their old-side lines must be exactly the file's
+            # lines. Unchecked deletions removed arbitrary victim files.
+            expected = old_text.splitlines()
+            seen: list[str] = []
+            bad = False
+            for hunk in s["hunks"]:
+                for rawline in hunk["lines"]:
+                    tag, txt = ((rawline[0], rawline[1:]) if rawline
+                                else (" ", ""))
+                    if tag in (" ", "-"):
+                        seen.append(txt)
+                    elif tag == "+":
+                        bad = True
+            if bad or seen != expected:
+                return (f"ERROR: deletion patch for {dst} does not match "
+                        "the current file content — refusing to delete; "
+                        "regenerate the diff and retry")
+            entry["new"] = None
+            continue
         old_lines = old_text.splitlines()
         new_lines = list(old_lines)
         # apply hunks bottom-up so earlier offsets stay valid
@@ -1593,25 +1752,73 @@ def apply_patch(patch: str) -> str:
         eol = "\r\n" if "\r\n" in old_text else "\n"
         new_text = eol.join(new_lines) + (eol if (not old_text
             or old_text.endswith("\n")) and new_lines else "")
-        planned.append((p, old_text, new_text))
-    reports: list[str] = []
-    for p, old_text, new_text in planned:
-        if new_text is None:
-            if p.exists():
-                try:
-                    p.unlink()
-                except OSError as e:
-                    return f"ERROR: cannot delete {p}: {e}"
-                reports.append(f"Deleted {p}")
-            else:
-                reports.append(f"Skipped delete of missing {p}")
-            continue
+        entry["new"] = new_text
+    # -- phase 2: write, rolling EVERYTHING back on any failure --------------
+    def _restore_bytes(target: Path, data: bytes) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(
+            f"{target.name}.rollback-{os.getpid()}-"
+            f"{threading.get_ident()}.tmp")
         try:
+            tmp.write_bytes(data)
+            os.replace(tmp, target)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    reports: list[str] = []
+    applied: list[dict] = []
+    for entry in planned:
+        p = entry["dst"]
+        src = entry["src"]
+        new_text = entry["new"]
+        try:
+            if new_text is None:
+                existed = p.exists() or p.is_symlink()
+                if existed:
+                    p.unlink()
+                applied.append(entry)
+                reports.append(f"Deleted {p}" if existed
+                               else f"Skipped delete of missing {p}")
+                continue
             _atomic_write_text(p, new_text)
+            applied.append(entry)
+            filestat.note_written(None, str(p))
+            if src != p:
+                src.unlink()  # rename: old path goes only after dst written
+                reports.append(f"Renamed {src} -> {p}")
+            else:
+                reports.append(_edit_report(p, entry["report_old"],
+                                            new_text))
         except OSError as e:
-            return f"ERROR: writing {p}: {e}"
-        filestat.note_written(None, str(p))
-        reports.append(_edit_report(p, old_text, new_text))
+            # Roll back everything applied so far from the in-memory
+            # backups — a blind retry must never double-apply file 1.
+            rolled: list[str] = []
+            unrecovered: list[str] = []
+            for a in reversed(applied):
+                adst, asrc = a["dst"], a["src"]
+                try:
+                    if a["new"] is None and a["dst_backup"] is None:
+                        pass  # was already missing; nothing to restore
+                    elif a["dst_backup"] is None:
+                        if adst.exists() or adst.is_symlink():
+                            adst.unlink()
+                    else:
+                        _restore_bytes(adst, a["dst_backup"])
+                    if (asrc != adst and a["src_backup"] is not None
+                            and not asrc.exists()):
+                        _restore_bytes(asrc, a["src_backup"])
+                    rolled.append(str(adst))
+                except OSError:
+                    unrecovered.append(str(adst))
+            msg = (f"ERROR: writing {p}: {e}; patch rolled back "
+                   f"({len(rolled)} file(s) restored)")
+            if unrecovered:
+                msg += f"; COULD NOT restore: {unrecovered}"
+            return msg
     return "\n".join(reports)
 
 

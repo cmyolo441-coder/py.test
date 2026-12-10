@@ -81,6 +81,8 @@ def _gamma_draw(shape: float, rng: random.Random) -> float:
             continue
         v = v * v * v
         u = rng.random()
+        if u <= 0.0:
+            continue  # log(0.0) raises ValueError (rng can return 0.0)
         if u < 1 - 0.0331 * x * x * x * x:
             return d * v
         if math.log(u) < 0.5 * x * x + d * (1 - v + math.log(v)):

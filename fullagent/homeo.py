@@ -24,6 +24,7 @@ healthy system seals a quiet all-clear and touches nothing.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -109,6 +110,7 @@ class Homeostasis:
         Defaults are wired by the Agent (re-seal, restart, sleep…)."""
         self.log = log
         self.repairs = repairs or {}
+        self._repair_lock = threading.Lock()
         self.last_report: CheckReport | None = None
         # head-seq cache: a check with no new events since the last one
         # re-measures nothing — vitals are a pure function of the log
@@ -124,8 +126,17 @@ class Homeostasis:
                      if e.data.get("status") == "error")
         error_rate = errors / len(tool_results) if tool_results else 0.0
 
-        durations = [float(e.data.get("duration", 0) or 0)
-                     for e in tool_results]
+        def _dur(v) -> float:
+            # One non-numeric duration in a hand-corrupted event used to
+            # crash the whole vitals check (float("...") ValueError).
+            try:
+                f = float(v or 0)
+            except (TypeError, ValueError):
+                return 0.0
+            import math
+            return f if math.isfinite(f) else 0.0
+
+        durations = [_dur(e.data.get("duration", 0)) for e in tool_results]
         import statistics  # ~170ms cold (fractions/decimal); defer to use
         mean_ms = (statistics.fmean(durations) * 1000
                    if durations else 0.0)
@@ -153,6 +164,12 @@ class Homeostasis:
     # -- the loop ------------------------------------------------------------------
 
     def check_and_repair(self) -> CheckReport:
+        """One homeostatic cycle, serialized: concurrent calls used to
+        both pass the head-cache check and double-fire repairs."""
+        with self._repair_lock:
+            return self._check_and_repair_locked()
+
+    def _check_and_repair_locked(self) -> CheckReport:
         """One homeostatic cycle: measure, repair what breaches,
         re-measure what was repaired.
 

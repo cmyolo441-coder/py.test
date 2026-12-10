@@ -206,6 +206,35 @@ def kill_process_group(proc: "subprocess.Popen", sig: int | None = None,
             pass
 
 
+# Hard cap on captured child output per stream in run_in_group. Output is
+# spooled to temp files (not pipes buffered whole in RAM): a `yes` for the
+# full timeout used to allocate gigabytes in the agent before any caller
+# could clip. Callers receive head+tail with a truncation note.
+MAX_CAPTURE_BYTES = 4 * 1024 * 1024
+
+
+def _read_spooled(fh, text: bool):
+    try:
+        fh.flush()
+        size = fh.seek(0, os.SEEK_END)
+        if size <= MAX_CAPTURE_BYTES:
+            fh.seek(0)
+            data = fh.read()
+            return data.decode("utf-8", "replace") if text else data
+        head_n = MAX_CAPTURE_BYTES // 2
+        fh.seek(0)
+        head = fh.read(head_n)
+        fh.seek(size - (MAX_CAPTURE_BYTES - head_n))
+        tail = fh.read()
+        note = (f"\n[... output truncated: {size} bytes total, showing "
+                f"first {head_n} and last {MAX_CAPTURE_BYTES - head_n} "
+                f"...]\n").encode("utf-8")
+        data = head + note + tail
+        return data.decode("utf-8", "replace") if text else data
+    except Exception:
+        return "" if text else b""
+
+
 def run_in_group(args: Any, *, timeout: float, input: Any = None,
                  shell: bool = False, env: dict | None = None,
                  cwd: str | None = None, text: bool = False,
@@ -218,11 +247,33 @@ def run_in_group(args: Any, *, timeout: float, input: Any = None,
       the ``sh -c`` wrapper, which used to leave grandchildren running
       forever (and holding our pipes open);
     * the child is always reaped (no zombies);
+    * PIPE output is spooled to a temp file and capped at
+      MAX_CAPTURE_BYTES per stream (head+tail kept) — a chatty child can
+      no longer balloon agent memory before callers clip;
     * raises ``subprocess.TimeoutExpired`` on timeout, like ``run``.
     """
+    import tempfile
+    _spooled: list = []
+    _out_target, _err_target = stdout, stderr
+    _out_fh = _err_fh = None
+    if stdout is subprocess.PIPE:
+        _out_fh = tempfile.TemporaryFile()
+        _out_target = _out_fh
+        _spooled.append(_out_fh)
+    if stderr is subprocess.PIPE:
+        _err_fh = tempfile.TemporaryFile()
+        _err_target = _err_fh
+        _spooled.append(_err_fh)
+
+    def _close_spooled() -> None:
+        for fh in _spooled:
+            try:
+                fh.close()
+            except Exception:
+                pass
     kw: dict[str, Any] = {
         "stdin": subprocess.PIPE if input is not None else subprocess.DEVNULL,
-        "stdout": stdout, "stderr": stderr, "shell": shell,
+        "stdout": _out_target, "stderr": _err_target, "shell": shell,
         "env": env, "cwd": cwd,
     }
     if text:
@@ -249,10 +300,17 @@ def run_in_group(args: Any, *, timeout: float, input: Any = None,
             proc.wait(timeout=2.0)
         except Exception:
             pass
+        _close_spooled()
         raise subprocess.TimeoutExpired(args, timeout)
     except BaseException:
         kill_process_group(proc, wait=2.0)
+        _close_spooled()
         raise
+    if _out_fh is not None:
+        out = _read_spooled(_out_fh, text)
+    if _err_fh is not None:
+        err = _read_spooled(_err_fh, text)
+    _close_spooled()
     return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
 

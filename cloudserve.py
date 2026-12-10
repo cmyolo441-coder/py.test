@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import http.server
+import ipaddress
 import json
 import os
 import queue
@@ -107,7 +108,12 @@ def get_token(_created: "list | None" = None) -> str:
 
 def _is_loopback(host: str) -> bool:
     h = (host or "").strip().strip("[]").lower()
-    return h in ("localhost", "::1") or h.startswith("127.")
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False  # "127.evil.example" startswith("127.") used to pass
 
 
 def _ensure_working_model(cfg) -> str:
@@ -355,6 +361,25 @@ class ThreadedServer(socketserver.ThreadingMixIn,
     allow_reuse_address = True
 
 
+class ThreadedServer6(ThreadedServer):
+    # IPv6 listener (HTTPServer defaults to AF_INET: binding "::1"
+    # crashed with gaierror Address family not supported).
+    import socket as _socket
+    address_family = _socket.AF_INET6
+
+
+def _port_type(value: str) -> int:
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(
+            f"port must be an integer, got {value!r}")
+    if not 0 <= port <= 65535:
+        raise argparse.ArgumentTypeError(
+            f"port must be 0-65535, got {port}")
+    return port
+
+
 def main() -> int:
     try:
         default_port = int(os.environ.get("FULLAGENT_CLOUD_PORT", "18791"))
@@ -369,9 +394,12 @@ def main() -> int:
     default_host = (
         os.environ.get("FULLAGENT_CLOUD_HOST", "").strip() or "127.0.0.1")
     ap = argparse.ArgumentParser(description="FullAgent Cloud Server")
-    ap.add_argument("--port", type=int, default=default_port)
+    ap.add_argument("--port", type=_port_type, default=default_port)
     ap.add_argument("--host", default=default_host)
     args = ap.parse_args()
+    # --host "" used to bind 0.0.0.0 (all interfaces) — same protection
+    # as the empty-env path: empty means the safe loopback default.
+    args.host = (args.host or "").strip() or "127.0.0.1"
 
     created: list = []
     tok = get_token(created)
@@ -391,7 +419,8 @@ def main() -> int:
     print(f"[cloud] agent ready; listening on {args.host}:{args.port}",
           flush=True)
 
-    with ThreadedServer((args.host, args.port), Handler) as httpd:
+    _srv_cls = ThreadedServer6 if ":" in args.host else ThreadedServer
+    with _srv_cls((args.host, args.port), Handler) as httpd:
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:

@@ -167,10 +167,26 @@ class WorkflowEngine:
     def save(self, wf: Workflow) -> Path:
         self.dir.mkdir(parents=True, exist_ok=True)
         path = self._path(wf.name)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(wf.to_dict(), indent=2), encoding="utf-8")
+        # Unique tmp (mkstemp) + fsync + replace: the fixed per-name tmp
+        # raced concurrent saves of the same workflow (interleaved writes
+        # could leave torn JSON behind).
         import os
-        os.replace(tmp, path)
+        import tempfile
+        payload = json.dumps(wf.to_dict(), indent=2)
+        fd, tmp = tempfile.mkstemp(dir=str(self.dir), prefix=".wf-",
+                                   suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         self.log.append("workflow.saved",
                         {"name": wf.name, "steps": len(wf.steps)},
                         actor="sovereign")
@@ -257,6 +273,17 @@ class WorkflowEngine:
                             # a BLOCK, not a run-killer.
                             try:
                                 verdict = self.judge.check(step.expect)
+                                # Validate the verdict SHAPE inside the try:
+                                # a None/malformed verdict used to raise
+                                # AttributeError in the else branch, killing
+                                # the run with ABANDONED instead of a clean
+                                # BLOCKED report.
+                                _passed = getattr(verdict, "passed", None)
+                                _detail = getattr(verdict, "detail", None)
+                                if (not isinstance(_passed, bool)
+                                        or not isinstance(_detail, str)):
+                                    raise ValueError(
+                                        f"malformed judge verdict: {verdict!r}")
                             except Exception as e:  # noqa: BLE001
                                 r.status = "blocked"
                                 r.check = (f"judge crashed: "
@@ -264,12 +291,12 @@ class WorkflowEngine:
                                 r.summary = (r.summary + "\nEXPECT ERROR: "
                                              + r.check).strip()
                             else:
-                                r.check = verdict.detail
-                                if not verdict.passed:
+                                r.check = _detail
+                                if not _passed:
                                     r.status = "blocked"
                                     r.summary = (r.summary
                                                  + f"\nEXPECT FAILED: "
-                                                 f"{verdict.detail}").strip()
+                                                 f"{_detail}").strip()
                     self.log.append("workflow.step",
                                     {"name": wf.name, "phase": phase_num,
                                      **r.to_dict()},
@@ -361,6 +388,17 @@ class WorkflowEngine:
             rep["status"] = "error"
             rep["summary"] = (str(rep.get("summary", ""))
                               + " [no status reported by executor]").strip()
+        # Whitelist: an off-contract status ("failed", "success", 42...)
+        # used to pass as DONE because the engine only stops on
+        # blocked/error. Anything outside {done, blocked, error} is an
+        # error — never silently green-light the workflow.
+        _st = rep.get("status")
+        if not isinstance(_st, str) or _st not in ("done", "blocked", "error"):
+            rep["summary"] = (
+                str(rep.get("summary", ""))
+                + f" [executor reported invalid status {_st!r} — "
+                  "treated as error]").strip()
+            rep["status"] = "error"
         rep.setdefault("summary", "")
         return rep
 

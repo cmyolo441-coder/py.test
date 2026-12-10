@@ -18,6 +18,12 @@ def digest(directives: List[Directive], max_chars: int = 3500) -> str:
     flow = [d for d, _ in ranked([x for x in directives if x.scope == "workflow"])][:8]
     hard = [d for d, _ in ranked([x for x in directives
                                   if x.strength == MUST and x.scope not in ("reply", "workflow", "identity")])][:14]
+    # SHOULD/PREFER tool/global directives matched NO bucket before
+    # (hard is MUST-only; style/flow are scope-exclusive) — five such
+    # rules digested to "" entirely.
+    standing = [d for d, _ in ranked([x for x in directives
+                                      if x.scope in ("tool", "global")
+                                      and x.strength != MUST])][:14]
     parts: List[str] = []
     size = 0
 
@@ -25,19 +31,28 @@ def digest(directives: List[Directive], max_chars: int = 3500) -> str:
         nonlocal size
         if not ds or size >= max_chars:
             return
+        # Charge the title AND the inter-part blank line BEFORE admitting
+        # items (the old accounting added the title after, so output
+        # could exceed max_chars).
+        sep = 2 if parts else 0
+        if size + sep + len(title) + 1 > max_chars:
+            return
         block = [title]
+        block_len = len(title)
         for d in ds:
             item = "- " + d.text
-            if size + len(item) + 1 > max_chars:
+            if size + sep + block_len + 1 + len(item) > max_chars:
                 break
             block.append(item)
-            size += len(item) + 1
+            block_len += 1 + len(item)
         if len(block) > 1:
+            size += sep + block_len
             parts.append(NL.join(block))
-            size += len(title) + 2
 
     add("Core identity:", ident)
     add("Strongest standing directives:", hard)
+    if standing:
+        add("Standing directives:", standing)
     add("Reply shaping:", style)
     add("Workflow:", flow)
     return (NL + NL).join(parts)

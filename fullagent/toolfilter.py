@@ -270,12 +270,23 @@ def compression_enabled() -> bool:
     return mode() in ("filter", "compress")
 
 
-def filter_signature(user_text: str) -> str:
-    """Cache key fragment: which groups the text activates."""
+def filter_signature(user_text: str, recent: tuple = (),
+                     registry_token: str = "") -> str:
+    """Cache key fragment: which groups the text activates.
+
+    select_tools additionally depends on `recent` (recently used tools
+    stay visible) and on the registry contents, so both must be part of
+    the key — otherwise a cached schema set outlives the recency window
+    (or a same-count registry change) and stale schemas are served."""
     text = (user_text or "").lower()
     hits = [str(i) for i, (rx, _) in enumerate(_GROUP_RES)
             if rx.search(text)]
-    return ",".join(hits)
+    sig = ",".join(hits)
+    if recent:
+        sig += "|recent=" + ",".join(recent)
+    if registry_token:
+        sig += "|reg=" + str(registry_token)
+    return sig
 
 
 def selected_schemas(registry: dict, user_text: str,

@@ -150,7 +150,8 @@ def _suite(tmp_path, body):
 def test_mutate_restores_bytes_and_tests_fresh_bytecode(log, tmp_path):
     from fullagent.mutate import MutationTester
 
-    src = (b"def f(a, b):\r\n    # caf\xe9\r\n    return a + b\r\n\r\n"
+    src = (b"# -*- coding: latin-1 -*-\r\n"
+           b"def f(a, b):\r\n    # caf\xe9\r\n    return a + b\r\n\r\n"
            b"def g(a, b):\r\n    return a - b\r\n")
     target = tmp_path / "calc.py"
     target.write_bytes(src)

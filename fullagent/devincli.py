@@ -22,6 +22,7 @@ import time
 from typing import Any, Callable
 
 from . import config
+from .cancelguard import TurnCancelled, cancel_requested
 from .client import APIError, StreamResult
 
 _DEVIN_PATH = shutil.which("devin") or os.environ.get("DEVIN_CLI_PATH", "devin")
@@ -100,7 +101,12 @@ class _Acp:
                 [_DEVIN_PATH] + args, cwd=cwd or None,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, text=True, bufsize=1,
-                errors="replace")
+                errors="replace",
+                # Own session: close() must kill the whole TREE (devin
+                # forks helpers/grandchildren that otherwise outlive a
+                # timeout and keep burning quota).
+                **({"start_new_session": True} if os.name == "posix"
+                   else {}))
         except FileNotFoundError:
             raise APIError(
                 f"devin CLI not found ({_DEVIN_PATH}). Install it and run "
@@ -147,7 +153,8 @@ class _Acp:
 
     def call(self, method: str, params: dict,
              on_update: Callable[[dict], None] | None = None,
-             timeout: float | None = None) -> dict:
+             timeout: float | None = None,
+             should_cancel: Callable[[], bool] | None = None) -> dict:
         """Send a request; dispatch notifications; return the result.
 
         ``timeout`` extends the deadline for THIS call — the
@@ -161,6 +168,9 @@ class _Acp:
         self._send({"jsonrpc": "2.0", "id": rid,
                     "method": method, "params": params})
         while True:
+            if cancel_requested(should_cancel):
+                self.close()
+                raise TurnCancelled("devin call cancelled by user")
             if self._remaining() <= 0:
                 self.close()
                 raise APIError(f"devin acp: timed out during {method}",
@@ -179,6 +189,8 @@ class _Acp:
                 msg = json.loads(line)
             except ValueError:
                 continue
+            if not isinstance(msg, dict):
+                continue  # valid JSON scalar/array frame: skip, never crash
             if msg.get("method"):
                 # agent->client request or notification
                 if on_update is not None:
@@ -192,13 +204,17 @@ class _Acp:
                 continue
             if "error" in msg:
                 err = msg["error"] or {}
-                detail = err.get("message") or json.dumps(err)
-                data = err.get("data") or {}
-                if isinstance(data, dict) and data.get("cognition.ai/errorKind"):
-                    detail += f" ({data['cognition.ai/errorKind']})"
+                if not isinstance(err, dict):
+                    detail = str(err)
+                else:
+                    detail = err.get("message") or json.dumps(err)
+                    data = err.get("data") or {}
+                    if isinstance(data, dict) and data.get("cognition.ai/errorKind"):
+                        detail += f" ({data['cognition.ai/errorKind']})"
                 self.close()
                 raise APIError(f"devin acp {method}: {detail}", status=0)
-            return msg.get("result") or {}
+            res = msg.get("result") or {}
+            return res if isinstance(res, dict) else {"value": res}
 
     def close(self) -> None:
         try:
@@ -206,14 +222,20 @@ class _Acp:
                 self._proc.stdin.close()
         except Exception:
             pass
+        # Kill the whole process GROUP (devin may have forked helpers
+        # that outlive a direct-child kill), not just the leader.
         try:
-            self._proc.kill()
+            from .cancelguard import kill_process_group
+            kill_process_group(self._proc, wait=5.0)
         except Exception:
-            pass
-        try:
-            self._proc.wait(timeout=5)
-        except Exception:
-            pass
+            try:
+                self._proc.kill()
+            except Exception:
+                pass
+            try:
+                self._proc.wait(timeout=5)
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -709,6 +731,7 @@ def _run(provider, model: config.Model, effort, messages: list[dict],
     # the whole turn.
     result = None
     last_err: APIError | None = None
+    emitted_any = [False]  # anything already streamed to the UI?
     for attempt in range(2):
         acp = _Acp(acp_model, os.getcwd(), timeout)
         # a retry must not duplicate the partial stream from attempt 1
@@ -730,14 +753,21 @@ def _run(provider, model: config.Model, effort, messages: list[dict],
         _HOLD = 32
 
         def _emit_safe(final: bool = False) -> None:
-            if on_token is None or summary_cut[0]:
+            if on_token is None:
                 return
             combined = "".join(text_parts)
             s = _summary_start(combined)
             if s >= 0:
-                if _SUMMARY_CLOSE in combined[s:].lower():
+                _close = combined.lower().find(_SUMMARY_CLOSE, s)
+                if _close >= 0:
                     summary_cut[0] = True
-                head = combined[:s]
+                    # Keep text AFTER the summary artifact flowing (the
+                    # old early-return suppressed all post-summary live
+                    # text forever once the cut flipped).
+                    head = combined[:s] + combined[
+                        _close + len(_SUMMARY_CLOSE):]
+                else:
+                    head = combined[:s]
             else:
                 head = combined
             # strip <tool_call .....</tool_call> regions (and an
@@ -750,6 +780,7 @@ def _run(provider, model: config.Model, effort, messages: list[dict],
             emitted[0] = max(emitted[0], cut)
             if new:
                 on_token(new)
+                emitted_any[0] = True
 
         def on_msg(msg: dict) -> None:
             if msg.get("method") != "session/update":
@@ -773,9 +804,11 @@ def _run(provider, model: config.Model, effort, messages: list[dict],
                 "protocolVersion": 1,
                 "clientCapabilities": {
                     "fs": {"readTextFile": False, "writeTextFile": False},
-                    "terminal": False}}, on_update=on_msg)
+                    "terminal": False}}, on_update=on_msg,
+                should_cancel=should_cancel)
             session = acp.call("session/new", {
-                "cwd": os.getcwd(), "mcpServers": []}, on_update=on_msg)
+                "cwd": os.getcwd(), "mcpServers": []}, on_update=on_msg,
+                should_cancel=should_cancel)
             sid = session.get("sessionId")
             if not sid:
                 raise APIError(
@@ -787,7 +820,8 @@ def _run(provider, model: config.Model, effort, messages: list[dict],
             result = acp.call("session/prompt", {
                 "sessionId": sid,
                 "prompt": [{"type": "text", "text": prompt}]},
-                on_update=on_msg, timeout=timeout)
+                on_update=on_msg, timeout=timeout,
+                should_cancel=should_cancel)
             # The summarizer agent sometimes answers with ONLY its
             # <summary> artifact — nothing for the caller. Nudge once and
             # retry rather than returning an empty/meta reply. Safe to
@@ -805,7 +839,10 @@ def _run(provider, model: config.Model, effort, messages: list[dict],
             last_err = e
             transient = ("timed out" in str(e) or "exited" in str(e)
                          or "pipe closed" in str(e))
-            if attempt == 0 and transient:
+            # Never retry after tokens were already streamed to the UI:
+            # the retry's fresh emitted counter re-sent the prefix
+            # (final content 100 chars, UI stream 168). Raise instead.
+            if attempt == 0 and transient and not emitted_any[0]:
                 time.sleep(0.5)
                 continue
             raise

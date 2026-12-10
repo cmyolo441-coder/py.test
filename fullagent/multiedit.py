@@ -24,6 +24,7 @@ from .tools import (
     RISK_SAFE,
     Tool,
     _atomic_write_text,
+    _coerce_bool,
     _match_eol,
     _read_text_exact,
     _checked,
@@ -365,6 +366,11 @@ def multi_edit(file_path: str, edits: list[dict[str, Any]],
     backoff, fresh re-read, fuzzy re-match, full re-validation — at most 2
     retries, then the original error is returned.
     """
+    # Stringified booleans are truthy ("false") — coerce first so
+    # preview_only="false" actually applies the edits.
+    preview_only, err = _coerce_bool(preview_only, "preview_only", False)
+    if err:
+        return err
     p, err = _checked(file_path)
     if err:
         return err

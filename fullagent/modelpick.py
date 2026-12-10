@@ -12,6 +12,7 @@ get_effective_model() and clears it after that turn.
 from __future__ import annotations
 
 import difflib
+import re
 
 from .config import DEFAULT_MODEL_ID, MODELS, Model, model_by_id
 
@@ -107,16 +108,24 @@ def resolve_model(query: str) -> Model | None:
     for m in MODELS:
         if m.label.lower() == ql:
             return m
-    # 3. substring of id or label -> best difflib score among those
+    # 3. substring of id or label -> best difflib score among those.
+    # Segment-exact matches (a [-._ ]-separated component of the id/label
+    # EQUALS the query) outrank mere substring hits: plain difflib ratio
+    # is biased toward the SHORTEST id containing the substring, so
+    # "flash" landed on swe-2-flash-medium over the flash flagship.
     sub = [m for m in MODELS if ql in m.id.lower() or ql in m.label.lower()]
     if sub:
-        return max(
-            sub,
-            key=lambda m: max(
+        def _score(m) -> tuple:
+            _segs = [s for s in re.split(r"[-._\s]+",
+                                         (m.id + " " + m.label).lower()) if s]
+            _seg_exact = 1 if ql in _segs else 0
+            _ratio = max(
                 difflib.SequenceMatcher(None, ql, m.id.lower()).ratio(),
                 difflib.SequenceMatcher(None, ql, m.label.lower()).ratio(),
-            ),
-        )
+            )
+            return (_seg_exact, _ratio)
+
+        return max(sub, key=_score)
     # 4. fuzzy best over id + label (see cutoff note in list_models)
     cand = difflib.get_close_matches(
         q, [m.id for m in MODELS] + [m.label for m in MODELS],
@@ -136,6 +145,12 @@ def set_turn_model(agent: object, model_id: str) -> bool:
     """Store a one-turn model override. Returns False if id unknown."""
     m = model_by_id(model_id)
     if m is None:
+        # Clear any stale override: a failed --once must not leave the
+        # PREVIOUS override silently applying to the next turn.
+        try:
+            agent.turn_model_override = None  # type: ignore[attr-defined]
+        except Exception:
+            pass
         return False
     agent.turn_model_override = m.id  # type: ignore[attr-defined]
     return True

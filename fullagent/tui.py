@@ -519,6 +519,23 @@ def _disp_width(s: str) -> int:
     return w
 
 
+_ANSI_RE = re.compile(
+    r"\x1b\[[0-9;?]*[ -/]*[@-~]"          # CSI sequences
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC (hyperlinks/clipboard)
+    r"|\x1b[@-Z\\-_]"                      # ESC single-char sequences
+    r"|\x1b."                              # any other ESC + char
+    r"|[\x00-\x08\x0b-\x1f\x7f-\x9f]")     # C0/C1 controls (keep \n, \t)
+
+
+def _sanitize_term(text: str) -> str:
+    """Strip ANSI/control sequences from UNTRUSTED text (model output,
+    tool results, file contents) before it reaches the terminal via
+    Rich prints: raw ESC[2J, OSC-8 hyperlinks and OSC-52 clipboard
+    writes in a `cat`ed file must never reach the user's terminal.
+    Rich's OWN styling is generated after this boundary, unaffected."""
+    return _ANSI_RE.sub("", str(text))
+
+
 def _truncate_w(s: str, maxw: int) -> str:
     """Truncate s to at most maxw columns, appending … when truncated.
     Never splits a wide character."""
@@ -619,6 +636,8 @@ def _patched_stdout():
     finally:
         try:
             proxy.close()
+        except Exception:
+            pass  # a broken pipe on close must not skip caller teardown
         finally:
             sys.stdout, sys.stderr = orig_out, orig_err
 
@@ -911,12 +930,19 @@ class OverlayList:
         # misalign the box
         if len(self._plain) != len(self.items):
             self._plain = [self._strip_html(h) for h, _ in self.items]
-        inner = max(30, width - 2)
+        inner = max(8, width - 2)
         frags: list = []
         title = _truncate_w(f" {self.title} ", inner)
         frags.append(("class:overlay.border",
                       f"╔{title}{'═' * max(0, inner - _disp_width(title))}╗\n"))
-        shown = self.items[self._top:self._top + self.WINDOW]
+        # Adaptive window: the fixed 10-row window clipped the overlay
+        # footer (and items) on short terminals / under the live pane.
+        try:
+            _rows_avail = shutil.get_terminal_size((100, 24)).lines
+        except Exception:
+            _rows_avail = 24
+        _win = max(3, min(self.WINDOW, max(3, _rows_avail - 10)))
+        shown = self.items[self._top:self._top + _win]
         for i, (html, meta) in enumerate(shown):
             real_i = self._top + i
             selected = real_i == self.index
@@ -974,6 +1000,7 @@ class UI:
 
         # turn state
         self._busy = False
+        self._stopped = False  # set at run() teardown; swarm pulse obeys it
         # Follow-up messages typed while a turn is running.  They are
         # drained strictly one at a time: a second agent.run_turn() must
         # never overlap the first over the shared message list.
@@ -1067,7 +1094,10 @@ class UI:
             cols = get_app().output.get_size().columns
         except Exception:
             cols = shutil.get_terminal_size((100, 24)).columns
-        self._width_cache = max(60, cols)
+        # Actual terminal width (floor 10): the old max(60, cols) laid
+        # out ALL chrome 60-wide on narrower terminals, right-clipping
+        # every border (approve bar lost its closing corner entirely).
+        self._width_cache = max(10, cols)
         self._width_cache_ts = now
         return self._width_cache
 
@@ -1327,7 +1357,9 @@ class UI:
                 else:
                     frags.append(("", "\n"))
             return frags
-        rows = self._wrap_rows(text.strip("\n"), width)
+        # Reserve one column for the trailing cursor on the last row
+        # (a full-width row + cursor wrapped to width+1).
+        rows = self._wrap_rows(text.strip("\n"), max(1, width - 1))
         hidden = max(0, len(rows) - cap)
         if hidden:
             rows = rows[-(cap - 1):]
@@ -1571,6 +1603,13 @@ class UI:
         # closing "╮" wraps to the next line and corrupts the render
         while fixed_len(segs) > width and len(segs) > 2:
             segs.pop()
+        if fixed_len(segs) > width and segs:
+            # Even the 2 mandatory segments overflow (tiny terminal):
+            # truncate the last segment's text so the row fits exactly.
+            _over = fixed_len(segs) - width
+            _lt, _ls = segs[-1]
+            segs[-1] = (_truncate_w(_lt, max(1, _disp_width(_lt) - _over)),
+                        _ls)
 
         fill = max(0, width - fixed_len(segs))
         frags: list = [("class:box", "╭")]
@@ -1592,9 +1631,12 @@ class UI:
             name = _truncate_w(tool.name, max(1, inner - 34))
             head = f" ⚠ approve {name}? "
             y, n, a = " [y]es ", " [n]o ", " [a]lways "
+            # -2 for the two separator spaces between the buttons (they
+            # were not counted: the row rendered 2 cols wider than the
+            # terminal and the closing ╯ was clipped off).
             fill = "─" * max(0, inner - _disp_width(head)
                              - _disp_width(y) - _disp_width(n)
-                             - _disp_width(a))
+                             - _disp_width(a) - 2)
             return ([("class:box", "╰"),
                      ("class:box.approve", head),
                      (f"bold {C['green']}", y),
@@ -1617,6 +1659,8 @@ class UI:
             queued = f" · {pending} msg queued" if pending else ""
             tail = (f"{tok_rate}{elapsed}{queued} · Enter queue · "
                     "Esc Esc / ^C stop ")
+            if _disp_width(tail) > max(8, inner - 12):
+                tail = _truncate_w(tail, max(8, inner - 12))
             max_status = max(0, inner - _disp_width(f" ⠹ {tail}") - 4)
             status = _truncate_w(self._status_text, max_status)
             bar_len = (_disp_width(f" {frame} ") + _disp_width(status)
@@ -2012,7 +2056,15 @@ class UI:
     def _swarm_animating(self) -> bool:
         """Something on screen moves: live workers, the open dashboard or
         the board's settle hold. Only meaningful with a real app."""
-        if self.__dict__.get("app") is None:
+        # Stopped/exited UI: never animate (and never auto-continue a
+        # turn) after the app is gone — the pulse used to outlive run()
+        # and could start a turn on a dead UI during shutdown.
+        if self.__dict__.get("_stopped"):
+            return False
+        _app = self.__dict__.get("app")
+        if _app is None:
+            return False
+        if not getattr(_app, "is_running", True):
             return False
         if self._swarm_dash_open():
             return True
@@ -2024,6 +2076,10 @@ class UI:
     def _swarm_pulse_loop(self, rt: "_SwarmRuntime") -> None:
         idle_since = None
         while True:
+            if self.__dict__.get("_stopped"):
+                with rt.lock:
+                    rt.thread = None
+                return
             try:
                 now = time.monotonic()
                 animating = self._swarm_animating()
@@ -2091,6 +2147,8 @@ class UI:
             return 0
 
     def _swarm_idle(self) -> bool:
+        if self.__dict__.get("_stopped"):
+            return False
         q, lock = self._queue_state()
         with lock:
             return not (self._busy or getattr(self, "_turn_alive", False)
@@ -2140,6 +2198,8 @@ class UI:
     def _swarm_start_followup(self, pending: int) -> bool:
         """Hand the follow-up to the normal turn path, atomically: the same
         busy/queue lock as _dispatch(), so it can never overlap a turn."""
+        if self.__dict__.get("_stopped"):
+            return False
         q, lock = self._queue_state()
         with lock:
             if (self._busy or getattr(self, "_turn_alive", False) or q
@@ -3013,6 +3073,13 @@ class UI:
         @kb.add("c-d", filter=focused & ~ov & idle &
                 Condition(self._buffer_empty))
         def _ctrl_d(event):
+            # idle means "not approving", NOT "not busy": refuse to exit
+            # mid-turn (same race as /exit above).
+            if getattr(self, "_busy", False) or \
+                    getattr(self, "_turn_alive", False):
+                self._set_flash(
+                    "turn in progress — Esc to cancel first", C["yellow"])
+                return
             event.app.exit()
 
         @kb.add("c-l", filter=~ov & idle)
@@ -3204,42 +3271,66 @@ class UI:
         # cancelled the turn. Non-destructive stop — the manager stays
         # usable for later turns (shutdown(wait=False) would retire the
         # pool instead). Never let this raise into the key handler.
+        # OFF the key-handler thread: manager.stop() takes the manager
+        # lock and appends to the audit log (disk) per worker — doing
+        # that inline froze keys/redraw for n_workers × stop_time at
+        # exactly the moment the user was trying to unstick the UI
+        # (this module's own rule elsewhere: never on the render thread).
+        def _stop_workers() -> None:
+            try:
+                manager = self.agent.__dict__.get("subagents")
+                if manager is not None:
+                    rows = (manager.snapshot() or {}).get("workers", [])
+                    for row in rows:
+                        if row.get("state") in ("queued", "running",
+                                                "cancelling"):
+                            try:
+                                manager.stop(row["id"])
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+            try:
+                self._invalidate_agents()
+            except Exception:
+                pass
+
         try:
-            manager = self.agent.__dict__.get("subagents")
-            if manager is not None:
-                rows = (manager.snapshot() or {}).get("workers", [])
-                for row in rows:
-                    if row.get("state") in ("queued", "running", "cancelling"):
-                        try:
-                            manager.stop(row["id"])
-                        except Exception:
-                            pass
+            self._bg(_stop_workers)
         except Exception:
             pass
-        self._invalidate_agents()  # cancelled workers must leave the board now
         # Watchdog: if the turn thread is stuck (e.g. blocked in input()
         # or a hung subprocess), force-clear the busy state after 10s so
         # the UI never shows "cancelling…" forever.
         import threading as _th
+        # ONE watchdog at a time: every Esc press used to spawn another
+        # 10s thread (Esc-mashing during a stuck turn piled them up).
+        if self.__dict__.get("_cancel_watchdog_active"):
+            return cleared
+        self.__dict__["_cancel_watchdog_active"] = True
+
         def _watchdog():
             import time as _t
-            _t.sleep(10)
-            with lock:
-                stuck = self._busy and self._cancel_flag.is_set()
+            try:
+                _t.sleep(10)
+                with lock:
+                    stuck = self._busy and self._cancel_flag.is_set()
+                    if stuck:
+                        # _turn_alive deliberately stays true: the worker still
+                        # owns the shared history.  New input is queued by
+                        # _dispatch() and drains only when that worker returns.
+                        self._busy = False
+                        q.clear()
                 if stuck:
-                    # _turn_alive deliberately stays true: the worker still
-                    # owns the shared history.  New input is queued by
-                    # _dispatch() and drains only when that worker returns.
-                    self._busy = False
-                    q.clear()
-            if stuck:
-                try:
-                    self._set_status("")
-                    self._set_flash(
-                        "⚠ cancel timed out — worker still alive; "
-                        "input will queue", C["yellow"])
-                except Exception:
-                    pass
+                    try:
+                        self._set_status("")
+                        self._set_flash(
+                            "⚠ cancel timed out — worker still alive; "
+                            "input will queue", C["yellow"])
+                    except Exception:
+                        pass
+            finally:
+                self.__dict__["_cancel_watchdog_active"] = False
         _th.Thread(target=_watchdog, daemon=True).start()
         return cleared
 
@@ -3411,6 +3502,13 @@ class UI:
 
         q, lock = self._queue_state()
         with lock:
+            # Bounded pending queue: 1000 dispatches while a turn thread
+            # was stuck accumulated unboundedly (~1MB+ in repro).
+            if len(q) >= 100:
+                self._set_flash(
+                    "⏳ queue full (100 messages) — wait for the turn "
+                    "to finish", C["yellow"])
+                return
             q.append(text)
             if self._busy or getattr(self, "_turn_alive", False):
                 # A turn is running (or its stuck thread has not returned
@@ -3589,6 +3687,15 @@ class UI:
         except Exception:
             pass
         if cmd in ("/exit", "/quit", "/q"):
+            # Never exit mid-turn: shutdown/save raced the still-running
+            # turn thread (subagents stopped under it, concurrent
+            # save_session writes, prints after stdout restore).
+            if getattr(self, "_busy", False) or \
+                    getattr(self, "_turn_alive", False):
+                self.print_info(
+                    "turn in progress — press Esc to cancel first, "
+                    "then exit", C["yellow"])
+                return
             self.print_info(f"bye — session {self.agent.session_id} saved",
                             C["dim"])
             self._shutdown_subagents()
@@ -3779,7 +3886,19 @@ class UI:
                 self.print_info(handle_permissions_rules(self, rest), C["fg"])
             elif sub:
                 try:
-                    perms.set_mode(sub)
+                    if sub == "plan":
+                        # Route through planmode so the ACTUAL gate flag
+                        # (_plan_mode, read by the execution path) is set —
+                        # set_mode("plan") alone only relabeled the manager
+                        # and blocked nothing.
+                        from .planmode import enter_plan_mode
+                        enter_plan_mode(self.agent)
+                        perms = getattr(self.agent, "permissions", None) or perms
+                    else:
+                        if getattr(self.agent, "_plan_mode", False):
+                            from .planmode import exit_plan_mode
+                            exit_plan_mode(self.agent)
+                        perms.set_mode(sub)
                     self.print_info(f"✓ {perms.describe()}", C["green"])
                 except ValueError as e:
                     self.print_error(str(e))
@@ -5036,6 +5155,12 @@ class UI:
                 self.print_error("seq must be an integer")
             return
         if parts[0].lower() in ("cf", "counterfactual") and len(parts) > 1:
+            if getattr(self, "_busy", False) or \
+                    getattr(self, "_turn_alive", False):
+                self.print_error(
+                    "/theater cf replays history — wait for the turn "
+                    "to finish first")
+                return
             try:
                 report = th.counterfactual(int(parts[1]))
             except ValueError as e:
@@ -5673,8 +5798,9 @@ class UI:
 
             def flush_run() -> None:
                 if run:
-                    self.console.print(Text("\n".join(run)),
-                                       soft_wrap=run_soft)
+                    self.console.print(
+                        Text(_sanitize_term("\n".join(run))),
+                        soft_wrap=run_soft)
                     run.clear()
 
             for ln in block.split("\n"):
@@ -5800,13 +5926,16 @@ class UI:
         # live diff), or at the end of the turn when no answer followed.
         # "answer" marks that the current call's reply has started; it is
         # reset at each tool call (the next model call starts after it).
-        think = {"pending": [], "streamed": 0, "answer": False,
+        think = {"pending": [], "preview": [], "preview_chars": 0,
+                 "streamed": 0, "answer": False,
                  "lock": threading.Lock()}
 
         def _flush_thinking() -> None:
             with think["lock"]:
                 body = "".join(think["pending"])
                 think["pending"].clear()
+                think["preview"].clear()
+                think["preview_chars"] = 0
             # the live Thinking pane hands over to the transcript block
             if self._live_kind() == "think":
                 self._live_clear()
@@ -5865,8 +5994,19 @@ class UI:
                 with think["lock"]:
                     think["pending"].append(str(piece))
                     think["streamed"] += len(str(piece))
+                    # Bounded LIVE PREVIEW tail (the full pending buffer
+                    # above still feeds the flushed thinking block):
+                    # _live_text() joins the preview list every frame —
+                    # an unbounded list made long reasoning O(n²).
+                    _pv = str(piece)
+                    think["preview"].append(_pv)
+                    think["preview_chars"] += len(_pv)
+                    while think["preview_chars"] > 12000 \
+                            and len(think["preview"]) > 1:
+                        think["preview_chars"] -= len(
+                            think["preview"].pop(0))
                 if _reasoning_visible and not think["answer"]:
-                    self._live_set("think", think["pending"])
+                    self._live_set("think", think["preview"])
             _reasoning_status()
 
         # live shell streaming state — one tool runs at a time, so a plain
@@ -5890,8 +6030,9 @@ class UI:
             shell_live["lines"] = n + 1
             shell_live["streamed"] = True
             style = C["orange"] if stream == "err" else C["fg"]
-            self.console.print(Text(" │ " + line, style=style),
-                               soft_wrap=True)
+            self.console.print(
+                Text(" │ " + _sanitize_term(line), style=style),
+                soft_wrap=True)
 
         # Real-Time Streaming Live Diff Preview Engine (powered by LiveDiffStreamer)
         from .diffpreview import LiveDiffStreamer, DiffStreamLine
@@ -6332,25 +6473,39 @@ class UI:
             return True
         done = threading.Event()
         self._approve_result = False
-        self._approve_request = (tool, args, done)
-        self._invalidate()
-        # show what is being approved above the box — with a real diff
-        self.console.print(self._approval_line(tool, args))
-        preview = self._diff_preview(tool, args)
-        if preview is not None:
-            self.console.print(preview)
-        # Wake on cancel too: a turn cancelled (Esc/Ctrl+C before the bar
-        # got focus, the cancel watchdog, a programmatic cancel) used to
-        # leave this worker parked forever on done.wait(), holding the
-        # turn slot so every later message just queued behind it.
-        cancel = getattr(self, "_cancel_flag", None)
-        while not done.wait(0.25):
-            if cancel is not None and cancel.is_set():
-                self._approve_result = False
-                break
-        self._approve_request = None
-        self._invalidate()
-        return self._approve_result
+        _request = (tool, args, done)
+        self._approve_request = _request
+        try:
+            self._invalidate()
+            # show what is being approved above the box — with a real diff
+            try:
+                self.console.print(self._approval_line(tool, args))
+                preview = self._diff_preview(tool, args)
+                if preview is not None:
+                    self.console.print(preview)
+            except Exception:
+                # A print/preview failure (broken pipe, unencodable args)
+                # must never leak the approval state: _approving() stayed
+                # True forever and every keypress was swallowed.
+                return False
+            # Wake on cancel too: a turn cancelled (Esc/Ctrl+C before the bar
+            # got focus, the cancel watchdog, a programmatic cancel) used to
+            # leave this worker parked forever on done.wait(), holding the
+            # turn slot so every later message just queued behind it.
+            cancel = getattr(self, "_cancel_flag", None)
+            while not done.wait(0.25):
+                if cancel is not None and cancel.is_set():
+                    self._approve_result = False
+                    break
+            return self._approve_result
+        finally:
+            if self._approve_request is _request:
+                self._approve_request = None
+            done.set()
+            try:
+                self._invalidate()
+            except Exception:
+                pass
 
     def _answer_approve(self, answer: str) -> None:
         if self._approve_request is None:
@@ -6425,9 +6580,16 @@ class UI:
         current = 0
         for i, m in enumerate(MODELS):
             provider = PROVIDERS[m.provider]
-            tag = f' <style color="{m.tag_color}">[{m.tag}]</style>' if m.tag else ""
-            html = (f'<style color="{C["cyan"]}">{m.label}</style>{tag}'
-                    f' <style color="{C["dim"]}">{m.id} · {provider.name}</style>')
+            # Escape interpolated values: prompt_toolkit parses HTML()
+            # with an XML parser — a label/id containing & or < would
+            # raise inside the Ctrl+T key handler and kill the session.
+            tag = (f' <style color="{html_escape(str(m.tag_color))}">'
+                   f'[{html_escape(str(m.tag))}]</style>') if m.tag else ""
+            html = (f'<style color="{C["cyan"]}">'
+                    f'{html_escape(str(m.label))}</style>{tag}'
+                    f' <style color="{C["dim"]}">'
+                    f'{html_escape(str(m.id))} · '
+                    f'{html_escape(str(provider.name))}</style>')
             items.append((html, m.id))
             if m.id == self.cfg.model_id:
                 current = i
@@ -6510,8 +6672,10 @@ class UI:
         items = []
         current = 0
         for i, e in enumerate(EFFORTS):
-            html = (f'<style color="{e.color}"><b>{e.label}</b></style>'
-                    f' <style color="{C["dim"]}">{e.description}</style>')
+            html = (f'<style color="{html_escape(str(e.color))}">'
+                    f'<b>{html_escape(str(e.label))}</b></style>'
+                    f' <style color="{C["dim"]}">'
+                    f'{html_escape(str(e.description))}</style>')
             items.append((html, e.key))
             if e.key == self.cfg.effort:
                 current = i
@@ -6528,8 +6692,10 @@ class UI:
 
     def open_help(self) -> None:
         def row(cmd: str, desc: str) -> tuple[str, str]:
-            return (f'<style color="{C["cyan"]}">{cmd}</style>'
-                    f' <style color="{C["dim"]}">{desc}</style>', "")
+            return (f'<style color="{C["cyan"]}">'
+                    f'{html_escape(str(cmd))}</style>'
+                    f' <style color="{C["dim"]}">'
+                    f'{html_escape(str(desc))}</style>', "")
 
         items = [
             row("/model", "select model (PgUp/PgDn/Tab to navigate)"),
@@ -6597,22 +6763,78 @@ class UI:
         # stderr write is not proxied by patch_stdout and lands INSIDE the
         # prompt box (e.g. "WARNING │ fullagent.client │ token pre-check").
         from ._foundation import capture_logs_to_file
-        with capture_logs_to_file(tui_log_path()) as log_path:
-            self.log_path = log_path
-            with _patched_stdout():
+        self._stopped = False
+        # SIGTERM/SIGHUP (docker stop / kill / terminal disconnect):
+        # prompt_toolkit handles SIGINT only — without a handler the
+        # process dies in raw mode with no save. Exit the app cleanly
+        # so the finally-teardown below runs. Main thread only.
+        _prev_sigs: dict = {}
+        try:
+            import signal as _signal
+
+            def _on_term(*_a):
+                self._stopped = True
                 try:
-                    self.app.run()
-                except KeyboardInterrupt:
+                    self.app.exit()
+                except Exception:
                     pass
-                except EOFError:
-                    # stdin closed (piped/non-interactive) — exit cleanly
-                    self.console.print()
-                    self.print_info("⊘ no interactive terminal — run "
+
+            for _signame in ("SIGTERM", "SIGHUP"):
+                _sig = getattr(_signal, _signame, None)
+                if _sig is None:
+                    continue
+                try:
+                    _prev_sigs[_sig] = _signal.getsignal(_sig)
+                    _signal.signal(_sig, _on_term)
+                except (ValueError, OSError, AttributeError):
+                    pass
+        except Exception:
+            _prev_sigs = {}
+        try:
+            with capture_logs_to_file(tui_log_path()) as log_path:
+                self.log_path = log_path
+                try:
+                    with _patched_stdout():
+                        try:
+                            self.app.run()
+                        except KeyboardInterrupt:
+                            pass
+                        except EOFError:
+                            # stdin closed (piped/non-interactive) — exit cleanly
+                            try:
+                                self.console.print()
+                                self.print_info(
+                                    "⊘ no interactive terminal — run "
                                     "fullagent in a real TTY, or use "
                                     "headless commands "
                                     "(python main.py --help)", C["yellow"])
-            self._shutdown_subagents()
-            self.agent.save_session()
+                            except Exception:
+                                pass
+                        except Exception:
+                            pass  # teardown below must always run
+                finally:
+                    # Teardown in finally: a generic OSError from a closed
+                    # terminal (or a proxy-close failure) used to skip
+                    # shutdown/save entirely.
+                    self._stopped = True
+                    try:
+                        self._shutdown_subagents()
+                    except Exception:
+                        pass
+                    try:
+                        self.agent.save_session()
+                    except Exception:
+                        pass
+        finally:
+            try:
+                import signal as _signal2
+                for _sig, _prev in _prev_sigs.items():
+                    try:
+                        _signal2.signal(_sig, _prev)
+                    except (ValueError, OSError):
+                        pass
+            except Exception:
+                pass
 
     def print_banner(self) -> None:
         from . import __version__
@@ -7096,7 +7318,7 @@ class UI:
         🧠 panel (gradient header, italic dim body). Long thoughts are
         tail-truncated to keep scrollback sane; the raw text stays in the
         turn object for /export and the replay theater."""
-        body = text.strip()
+        body = _sanitize_term(text).strip()
         if not body:
             return
         lines = body.splitlines()
@@ -7115,12 +7337,13 @@ class UI:
                                  padding=(0, 1)))
 
     def print_error(self, text: str) -> None:
-        self.console.print(Panel(Text(text, style=C["red"]),
+        self.console.print(Panel(Text(_sanitize_term(text), style=C["red"]),
                                  border_style=C["red"], title="error",
                                  expand=False))
 
     def print_info(self, text: str, color: str | None = None) -> None:
-        self.console.print(Text(text, style=color or C["cyan"]))
+        self.console.print(
+            Text(_sanitize_term(text), style=color or C["cyan"]))
 
     def print_usage(self, turns) -> None:
         from .client import safe_token_counts

@@ -60,17 +60,36 @@ def _payload_key(ev: Event) -> str:
 
 
 def _write_path(ev: Event) -> str | None:
-    """The file a tool.call writes, if any."""
+    """The file a tool.call writes, if any.
+
+    Covers MultiEdit/multiedit (file_path) and apply_patch (first +++ 
+    target in the patch text) in addition to write_file/edit_file —
+    recognising only the latter two reported clean merges when both
+    branches MultiEdited the same file differently."""
     if ev.type != "tool.call":
         return None
     name = str(ev.data.get("name", ""))
-    if name not in ("write_file", "edit_file"):
-        return None
     args = ev.data.get("args") or {}
     if not isinstance(args, dict):
         return None
-    p = str(args.get("path", "")).strip()
-    return p or None
+    if name in ("write_file", "edit_file", "Write"):
+        p = str(args.get("path", "") or args.get("file_path", "")).strip()
+        return p or None
+    if name in ("MultiEdit", "multiedit"):
+        p = str(args.get("file_path", "") or args.get("path", "")).strip()
+        return p or None
+    if name == "apply_patch":
+        patch = args.get("patch")
+        if isinstance(patch, str):
+            for line in patch.splitlines():
+                if line.startswith("+++ "):
+                    tgt = line[4:].split("\t")[0].strip()
+                    if tgt.startswith("b/"):
+                        tgt = tgt[2:]
+                    if tgt and tgt != "/dev/null":
+                        return tgt
+        return None
+    return None
 
 
 def _content_hash(ev: Event) -> str:
@@ -85,7 +104,14 @@ def _content_hash(ev: Event) -> str:
     if not isinstance(args, dict):
         return ""
     parts = [f"{key}={args[key]}" for key in
-             ("content", "old_string", "new_string", "text") if key in args]
+             ("content", "old_string", "new_string", "text", "patch")
+             if key in args]
+    if "edits" in args:
+        # MultiEdit: the whole edit list identifies the write (canonical
+        # JSON so key order inside each edit dict does not matter).
+        import json as _json
+        parts.append("edits=" + _json.dumps(
+            args["edits"], sort_keys=True, default=str))
     if not parts:
         return ""
     return hashlib.sha256("\x00".join(parts).encode(
@@ -254,15 +280,16 @@ class TimelineMerger:
             else:
                 result.only_b.append(e)
 
-        self.log.append("merge.started",
-                        {"a": a, "b": b, "ancestor": anc,
-                         "into": result.branch}, actor="human")
-
-        # file-write conflicts: same path, different content, both sides
+        # file-write conflicts: same path, different content, both sides.
+        # The started/conflict events are appended INSIDE the materialise
+        # lock below with branch=result.branch: appending here without
+        # branch= landed them on whatever branch was currently checked
+        # out (possibly a third branch entirely), outside the merge.
         writes_a = {p: ev for ev in result.only_a
                     if (p := _write_path(ev))}
         writes_b = {p: ev for ev in result.only_b
                     if (p := _write_path(ev))}
+        conflict_events: list[dict] = []
         for path in sorted(set(writes_a) & set(writes_b)):
             ha, hb = _content_hash(writes_a[path]), _content_hash(
                 writes_b[path])
@@ -272,11 +299,18 @@ class TimelineMerger:
                     "a": {"seq": writes_a[path].seq,
                           "hash": ha},
                     "b": {"seq": writes_b[path].seq, "hash": hb}})
-                self.log.append("merge.conflict",
-                                {"path": path, "kind": "file_write",
-                                 "a": result.conflicts[-1]["a"],
-                                 "b": result.conflicts[-1]["b"]},
-                                actor="kernel")
+                # Seal BOTH SIDES' args into the event payload (the
+                # format() text promises both versions are sealed; the
+                # seqs+hashes alone cannot reconstruct either version).
+                conflict_events.append({
+                    "path": path, "kind": "file_write",
+                    "a": result.conflicts[-1]["a"],
+                    "b": result.conflicts[-1]["b"],
+                    "a_args": copy.deepcopy(
+                        writes_a[path].data.get("args") or {}),
+                    "b_args": copy.deepcopy(
+                        writes_b[path].data.get("args") or {}),
+                })
 
         # materialise the merged branch: replay logical events in a
         # deterministic interleave — A-exclusive, B-exclusive, shared —
@@ -325,6 +359,13 @@ class TimelineMerger:
                     self.log._by_id[base.id] = base
                     self.log._extra.add(base.id)
             self.log._heads[merge_branch] = base.id if base else None
+            self.log.append("merge.started",
+                            {"a": a, "b": b, "ancestor": anc,
+                             "into": result.branch}, actor="human",
+                            branch=merge_branch)
+            for _cev in conflict_events:
+                self.log.append("merge.conflict", _cev, actor="kernel",
+                                branch=merge_branch)
             # append with an explicit branch= instead of swapping the
             # shared self.log.branch: readers that look at log.branch
             # without the lock (TUI, other turns) never see the transient
@@ -339,7 +380,8 @@ class TimelineMerger:
                                 actor="merge", provenance=ev.provenance)
         self.log.checkout(merge_branch)
 
-        self.log.append("merge.merged", result.to_dict(), actor="kernel")
+        self.log.append("merge.merged", result.to_dict(), actor="kernel",
+                        branch=result.branch)
         return result
 
     # -- reporting ------------------------------------------------------------------

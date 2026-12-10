@@ -116,8 +116,13 @@ def wrap_execute(execute, on_status, turn_start: float, call_cap: int,
 
     def _wrapped(ev, approve, on_status_cb,
                  causation_id=None, on_tool_output=None):
-        on_status(encode(turn_start, idx_of.get(id(ev), base_idx + 1),
-                         call_cap, ev.name, getattr(ev, "args", {})))
+        # A raising progress callback (broken-pipe headless printer)
+        # must never prevent the tool call itself from executing.
+        try:
+            on_status(encode(turn_start, idx_of.get(id(ev), base_idx + 1),
+                             call_cap, ev.name, getattr(ev, "args", {})))
+        except Exception:
+            pass
         return execute(ev, approve, on_status_cb,
                        causation_id=causation_id,
                        on_tool_output=on_tool_output)

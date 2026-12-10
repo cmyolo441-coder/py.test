@@ -127,7 +127,11 @@ class IntentCompiler:
     def _parse(self, goal: str) -> tuple[list[dict], list[dict]]:
         """Validate the draft ONCE: keep well-formed items (with their raw
         dependencies preserved under _raw_deps), drop the rest."""
-        drafted = self.drafter(goal)
+        try:
+            drafted = self.drafter(goal)
+        except Exception as e:  # injectable drafter must degrade, not crash compile()
+            return [], [{"reason": f"drafter raised {type(e).__name__}: {e}",
+                         "item": ""}]
         # the drafter is injectable user/LLM code — never trust its shape:
         # None, a dict, or any other non-list degrades to an empty draft,
         # never a TypeError traceback mid-turn.

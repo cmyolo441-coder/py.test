@@ -44,9 +44,18 @@ MODEL_TABLE: dict[str, dict[str, Any]] = {
                                  "reasoning": True},
 }
 
+def _capability_of(spec) -> float:
+    """Capability score from a table spec — 0.0 when missing/malformed
+    (custom tables missing the key used to crash choose() with KeyError)."""
+    try:
+        return float((spec or {}).get("capability", 0) or 0)
+    except (TypeError, ValueError, AttributeError):
+        return 0.0
+
+
 # the strongest model in the DEFAULT table — the escalation ceiling when no
 # custom table is in play (kept for backwards compatibility)
-_STRONGEST = max(MODEL_TABLE, key=lambda m: MODEL_TABLE[m]["capability"])
+_STRONGEST = max(MODEL_TABLE, key=lambda m: _capability_of(MODEL_TABLE[m]))
 
 # ---------------------------------------------------------------------------
 # Difficulty classification (rung 1)
@@ -147,8 +156,11 @@ class Router:
         # with custom tables — the `escalated` flag and savings() both
         # compared against the wrong model.
         self._strongest = (max(self.table,
-                               key=lambda m: self.table[m]["capability"])
+                               key=lambda m: _capability_of(self.table[m]))
                            if self.table else _STRONGEST)
+
+    def _capability(self, model_id: str) -> float:
+        return _capability_of(self.table.get(model_id))
 
     def _capable(self, model_id: str, diff: Difficulty) -> bool:
         spec = self.table.get(model_id)
@@ -182,8 +194,7 @@ class Router:
         required = max(0.30, min(0.97, diff.score + 0.25))
 
         if prefer and prefer in self.table:
-            spec = self.table[prefer]
-            if self._capable(prefer, diff) and spec["capability"] >= required:
+            if self._capable(prefer, diff) and self._capability(prefer) >= required:
                 choice = RouteChoice(prefer, diff.score,
                                      f"pinned '{prefer}' is capable",
                                      escalated=False,
@@ -195,7 +206,7 @@ class Router:
 
         candidates = [m for m in self.table
                       if self._capable(m, diff)
-                      and self.table[m]["capability"] >= required]
+                      and self._capability(m) >= required]
         escalated = False
         if not candidates:
             # nothing cheap clears the bar -> strongest capable model
@@ -217,16 +228,15 @@ class Router:
             escalated = True
         if escalated:
             best = max(candidates,
-                       key=lambda m: (self.table[m]["capability"],
+                       key=lambda m: (self._capability(m),
                                       -self._cost(m, est_tokens)))
         else:
             # cheapest first; break ties toward higher capability
             best = min(candidates,
                        key=lambda m: (self._cost(m, est_tokens),
-                                      -self.table[m]["capability"]))
-        spec = self.table[best]
+                                      -self._capability(m)))
         reason = (f"difficulty {diff.score:.2f} -> cheapest capable "
-                  f"'{best}' (cap {spec['capability']:.2f})")
+                  f"'{best}' (cap {self._capability(best):.2f})")
         choice = RouteChoice(best, diff.score, reason,
                              escalated=escalated,
                              est_cost=self._cost(best, est_tokens),
@@ -255,13 +265,22 @@ class Router:
         if not decs:
             return {"routed": 0, "est_spent": 0.0, "strongest_cost": 0.0,
                     "saved": 0.0}
-        spent = sum(float(d.get("est_cost", 0.0)) for d in decs)
+        def _safe_float(v, default=0.0):
+            try:
+                f = float(v)
+            except (TypeError, ValueError, OverflowError):
+                return default
+            return f if f == f and f not in (float("inf"), float("-inf")) \
+                else default
+
+        spent = sum(_safe_float(d.get("est_cost", 0.0)) for d in decs)
         # strongest_cost must use each decision's OWN token estimate —
         # the old hardcoded 1500 made `saved` wrong whenever choose()
         # was called with a non-default est_tokens (1500 fallback keeps
         # pre-fix events comparable).
         strongest = sum(self._cost(self._strongest,
-                                   int(d.get("est_tokens", 1500)))
+                                   int(_safe_float(
+                                       d.get("est_tokens", 1500), 1500)))
                         for d in decs)
         return {"routed": len(decs), "est_spent": round(spent, 6),
                 "strongest_cost": round(strongest, 6),

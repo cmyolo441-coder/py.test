@@ -97,33 +97,58 @@ def _token_path() -> Path:
     return _registry_path().with_name("webhook.token")
 
 
-_TOKEN_CACHE: dict[str, str] = {}
+# Cache keyed by (path, mtime_ns, size): rotating the token file takes
+# effect on the NEXT request. The old cache was keyed by path alone and
+# cached forever — a leaked-token rotation while the server ran changed
+# nothing (old token kept working, new one got 401).
+_TOKEN_CACHE: dict[str, tuple] = {}
+_TOKEN_LOCK = threading.Lock()
+
+
+def _token_sig(path) -> tuple | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
 
 
 def webhook_token() -> str:
     """The per-install shared secret (created 0600 on first use)."""
     path = _token_path()
     key = str(path)
-    cached = _TOKEN_CACHE.get(key)
-    if cached:
-        return cached
-    tok = ""
-    try:
-        tok = path.read_text(encoding="utf-8").strip()
-    except OSError:
+    with _TOKEN_LOCK:
+        sig = _token_sig(path)
+        cached = _TOKEN_CACHE.get(key)
+        if cached and sig is not None and cached[1:] == sig:
+            return cached[0]
         tok = ""
-    if len(tok) < 16:
-        tok = secrets.token_urlsafe(32)
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-                         0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(tok + "\n")
-        except OSError as e:
-            _log.warning("webhook: could not persist token: %s", e)
-    _TOKEN_CACHE[key] = tok
-    return tok
+            tok = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            tok = ""
+        if len(tok) >= 16:
+            # Tighten a pre-existing weak-permission token file.
+            try:
+                os.chmod(str(path), 0o600)
+            except OSError:
+                pass
+        else:
+            tok = secrets.token_urlsafe(32)
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                             0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(tok + "\n")
+                try:
+                    os.chmod(str(path), 0o600)
+                except OSError:
+                    pass
+            except OSError as e:
+                _log.warning("webhook: could not persist token: %s", e)
+        _TOKEN_CACHE[key] = (tok,) + (_token_sig(path) or (0, 0))
+        return tok
 
 
 def _default_port() -> int:
@@ -283,9 +308,77 @@ class _WebhookHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _read_exact(self, n: int) -> bytes:
+        chunks: list[bytes] = []
+        remaining = n
+        while remaining > 0:
+            chunk = self.rfile.read(remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    def _read_chunked(self) -> bytes | None:
+        """Decode a chunked request body under the same cap, or None when
+        already answered (400/413/501). Content-Length-only reading used
+        to give chunked clients a 200 with an EMPTY body — the shell
+        action ran with no stdin and leftover chunk bytes desynced the
+        connection."""
+        body = bytearray()
+        while True:
+            size_line = self.rfile.readline(8192)
+            if not size_line:
+                self.close_connection = True
+                self._send_json(HTTPStatus.BAD_REQUEST,
+                                {"ok": False, "error": "truncated chunked body"})
+                return None
+            try:
+                size = int(size_line.split(b";", 1)[0].strip(), 16)
+            except ValueError:
+                self.close_connection = True
+                self._send_json(HTTPStatus.BAD_REQUEST,
+                                {"ok": False, "error": "bad chunk size"})
+                return None
+            if size < 0:
+                self.close_connection = True
+                self._send_json(HTTPStatus.BAD_REQUEST,
+                                {"ok": False, "error": "bad chunk size"})
+                return None
+            if len(body) + size > MAX_BODY_BYTES:
+                self.close_connection = True
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                                {"ok": False, "error": "body too large"})
+                return None
+            if size == 0:
+                # consume trailers up to the blank line
+                while True:
+                    trailer = self.rfile.readline(8192)
+                    if trailer in (b"\r\n", b"\n", b""):
+                        break
+                return bytes(body)
+            body.extend(self._read_exact(size))
+            crlf = self._read_exact(2)
+            if crlf != b"\r\n":
+                # tolerate a bare LF line ending from sloppy clients
+                if crlf[:1] != b"\n":
+                    self.close_connection = True
+                    self._send_json(HTTPStatus.BAD_REQUEST,
+                                    {"ok": False, "error": "bad chunk terminator"})
+                    return None
+
     def _read_body(self) -> bytes | None:
         """Body bytes, or None when the request was already answered
         (too large / malformed length)."""
+        te = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+        if te:
+            if "chunked" not in te:
+                self.close_connection = True
+                self._send_json(HTTPStatus.NOT_IMPLEMENTED,
+                                {"ok": False,
+                                 "error": f"unsupported Transfer-Encoding: {te}"})
+                return None
+            return self._read_chunked()
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
@@ -304,7 +397,7 @@ class _WebhookHandler(http.server.BaseHTTPRequestHandler):
             return None
         if length == 0:
             return b""
-        return self.rfile.read(length)
+        return self._read_exact(length)
 
     def do_POST(self) -> None:  # noqa: N802 — http.server convention
         if self.headers.get("Origin") or not self._host_ok():
@@ -406,6 +499,12 @@ def ensure_server(agent: Any, port: int | None = None) -> int | None:
         return None
     with _SERVER_LOCK:
         if _SERVER_STARTED:
+            # Dispatch to the LATEST registered agent's queue: the
+            # handler's queue is a class attribute bound at first start;
+            # without this, a second register() kept feeding the first
+            # agent's (possibly dead) queue forever.
+            _WebhookHandler.webhook_queue = getattr(
+                agent, "webhook_queue", None)
             return _SERVER_PORT
         try:
             _SERVER, _ = _start_server(agent, port=port)
@@ -513,7 +612,15 @@ def _handle_webhook_test(path: str, body: str = "") -> str:
     """POST real HTTP to the local server and verify a 200 comes back."""
     import http.client
 
-    port = _SERVER_PORT or _default_port()
+    # NEVER dial the fallback port when our server isn't running: any
+    # local process listening there would harvest the secret token from
+    # the X-FullAgent-Token header (and could fake a ✓).
+    if _SERVER_PORT is None:
+        return ("✗ webhook server is not running in this process — "
+                "start it with WebhookAdd / FULLAGENT_WEBHOOK_ENABLE=1 "
+                "first (refusing to send the token to an unverified "
+                "listener on the default port)")
+    port = _SERVER_PORT
     payload = (body or "").encode("utf-8")
     try:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
@@ -521,9 +628,9 @@ def _handle_webhook_test(path: str, body: str = "") -> str:
                      headers={"Content-Type": "application/json",
                               TOKEN_HEADER: webhook_token()})
         resp = conn.getresponse()
-        data = resp.read()
+        data = resp.read(65536)
         conn.close()
-    except OSError as e:
+    except (OSError, http.client.HTTPException) as e:
         return f"✗ could not reach webhook server on 127.0.0.1:{port}: {e}"
     if resp.status != 200:
         return (f"✗ POST /hook/{path} → HTTP {resp.status}: "
@@ -553,6 +660,8 @@ def register(agent: Any, port: int | None = None) -> None:
         # unbounded Queue grew by one item per agent:<prompt> POST forever
         agent.webhook_queue = queue.Queue(maxsize=MAX_QUEUED_PROMPTS)
     _LAST_AGENT = agent
+    if _SERVER_STARTED:
+        _WebhookHandler.webhook_queue = agent.webhook_queue
     # Opt-in only: no listening socket (and no extra thread) unless the
     # user has webhooks or explicitly enabled the server.
     if port is not None or _opted_in():

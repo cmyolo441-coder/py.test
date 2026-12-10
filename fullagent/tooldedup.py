@@ -104,6 +104,43 @@ def _cacheable(tool_name, status) -> bool:
     return False
 
 
+def _target_path(args) -> str | None:
+    """The file a path-bearing call acts on (for fingerprinting)."""
+    if not isinstance(args, dict):
+        return None
+    for k in ("path", "file_path", "filepath", "file"):
+        v = args.get(k)
+        if isinstance(v, str) and v:
+            return v
+    edits = args.get("edits")
+    if isinstance(edits, (list, tuple)) and edits and isinstance(edits[0], dict):
+        for k in ("path", "file_path"):
+            v = edits[0].get(k)
+            if isinstance(v, str) and v:
+                return v
+    return None
+
+
+def _fingerprint(args):
+    """(mtime_ns, size) of the call's target file, or None.
+
+    Cached reads and FAILED edits depend on on-disk state that can change
+    OUTSIDE this agent's synchronous tool calls (the user edits the file,
+    another process writes it, a background subagent/BashBG job launched
+    earlier lands its write later). Without a fingerprint the stale
+    result was replayed forever within the turn — a failed edit stayed
+    "not found" even after the file gained the exact old_string."""
+    p = _target_path(args)
+    if p is None:
+        return None
+    try:
+        from pathlib import Path
+        st = Path(p).stat()
+        return (st.st_mtime_ns, st.st_size)
+    except Exception:
+        return None
+
+
 def check(agent, tool_name, args):
     """Return (result_with_note, status) if this exact call already ran
     this turn, else None. Never mutates the cached entry."""
@@ -115,7 +152,12 @@ def check(agent, tool_name, args):
     hit = c.get(key(tool_name, args))
     if hit is None:
         return None
-    result, status = hit
+    if len(hit) >= 3:
+        result, status, fp = hit[0], hit[1], hit[2]
+        if _target_path(args) is not None and _fingerprint(args) != fp:
+            return None  # file changed underneath us — re-execute
+    else:
+        result, status = hit
     return (f"{copy.deepcopy(result)}\n{DEDUP_NOTE}", status)
 
 
@@ -131,7 +173,8 @@ def store(agent, tool_name, args, result, status="done"):
         return
     if len(c) >= _MAX_ENTRIES:
         c.pop(next(iter(c)))  # evict oldest
-    c[key(tool_name, args)] = (copy.deepcopy(result), status)
+    c[key(tool_name, args)] = (copy.deepcopy(result), status,
+                               _fingerprint(args))
 
 
 def reset(agent):

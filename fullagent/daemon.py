@@ -162,10 +162,21 @@ class Daemon:
                     "progress": 1.0}
 
         step.attempts += 1
+        # Seal the attempt BEFORE executing: a crash/BaseException during
+        # the executor used to lose the attempt entirely (resume showed
+        # attempts=0, PENDING — retries never exhausted, BLOCKED never
+        # reached). The attempt event is replayed in _resume_from.
+        self.log.append("daemon.attempt",
+                        {"mission_id": mission_id, "step_id": step.id,
+                         "attempt": step.attempts},
+                        actor="daemon")
         result = ""
         if self.executor is not None:
             try:
-                result = str(self.executor(step.task))
+                _raw = self.executor(step.task)
+                # str(None) == "None" used to pass as a successful result.
+                result = ("ERROR: executor returned None"
+                          if _raw is None else str(_raw))
             except Exception as e:
                 result = f"ERROR: {type(e).__name__}: {e}"
         else:
@@ -217,8 +228,8 @@ class Daemon:
             return False
         try:
             m = self.resume(mission_id)
-            if m is None or m.state == "DONE":
-                return False
+            if m is None or m.state in ("DONE", "ABANDONED"):
+                return False  # already terminal — no duplicate done seals
             self._patch_state(m, "ABANDONED")
             self.log.append("daemon.done",
                             {"mission_id": mission_id, "state": "ABANDONED",
@@ -291,9 +302,27 @@ class Daemon:
                  for s in base.get("steps") or []]
         m = Mission(mission_id, str(base.get("statement", "")), steps,
                     state="RUNNING")
-        # replay checkpoints and ticks in sealed order
+        # replay attempts, checkpoints and ticks in sealed order
         for e in evs:
-            if e.get("type") == "daemon.checkpoint":
+            if e.get("type") == "daemon.attempt":
+                for s in m.steps:
+                    if s.id == e.get("step_id"):
+                        s.attempts = max(s.attempts,
+                                         int(e.get("attempt", 0)))
+            elif e.get("type") == "daemon.tick":
+                # A tick sealed but its checkpoint lost to a crash still
+                # counts: restore the step outcome it carried. (The next
+                # checkpoint, if any, overwrites ticks with its absolute
+                # count — sealed order makes this safe.)
+                m.ticks += 1
+                _sd = e.get("step") or {}
+                for s in m.steps:
+                    if s.id == _sd.get("id"):
+                        s.state = _sd.get("state", s.state)
+                        s.attempts = max(s.attempts,
+                                         int(_sd.get("attempts", 0)))
+                        s.result = _sd.get("result", s.result)
+            elif e.get("type") == "daemon.checkpoint":
                 m.ticks = int(e.get("ticks", m.ticks))
                 m.state = str(e.get("state", m.state))
                 by_id = {s["id"]: s for s in e.get("steps") or []}
@@ -340,16 +369,35 @@ class Daemon:
         """Deterministic predicates over the fold that justify waking the
         daemon for another tick. The daemon itself never sleeps or polls —
         this only REPORTS what currently holds."""
-        st = fold(self.log)
         reasons: list[str] = []
         running = [r for r in self.missions() if r["state"] == "RUNNING"]
         if running:
             reasons.append(f"{len(running)} mission(s) RUNNING with "
                            "pending steps")
-        failed_verdicts = sum(1 for v in st.verdicts if v.get("passed") is False)
+        # Only verdicts/budget events sealed AFTER the last daemon event
+        # justify a wake — counting all historical ones made due() stay
+        # True forever after the first failure. (Fold verdict dicts carry
+        # no seq, so scan the retained events directly.)
+        try:
+            evs = self.log.events()
+        except Exception:
+            evs = []
+        last_daemon_seq = -1
+        for e in evs:
+            if str(getattr(e, "type", "")).startswith("daemon."):
+                last_daemon_seq = max(last_daemon_seq, int(getattr(e, "seq", -1)))
+        failed_verdicts = 0
+        budget_events = 0
+        for e in evs:
+            if int(getattr(e, "seq", -1)) <= last_daemon_seq:
+                continue
+            if e.type == "judge.verdict" and e.data.get("passed") is False:
+                failed_verdicts += 1
+            elif e.type == "budget.event":
+                budget_events += 1
         if failed_verdicts:
             reasons.append(f"{failed_verdicts} failed verdict(s) to react to")
-        if st.budget_events:
+        if budget_events:
             reasons.append("budget event sealed — re-evaluate missions")
         return reasons
 

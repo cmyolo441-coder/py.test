@@ -145,15 +145,45 @@ class CacheEntry:
 
 
 def _path_fingerprint(tool: str, args: dict) -> tuple | None:
-    """(mtime_ns, size, ino) of the path a path-based read looks at, or
-    None when the tool has no single path (search/glob). Used to refuse a
-    cache hit when the file/dir changed after it was prefetched."""
+    """Freshness fingerprint for a prefetched read.
+
+    read_file/file_info/list_dir: (mtime_ns, size, ino) of the path.
+    search_files/glob_files: a capped recursive fingerprint of the
+    searched tree ((rel, mtime_ns, size) for up to 512 files) — these
+    used to return None, so search/glob prefetches were served STALE
+    indefinitely within a turn regardless of filesystem changes.
+    Used to refuse a cache hit when anything it read has changed."""
+    import os
+    if tool in ("search_files", "glob_files"):
+        root = args.get("path") or "."
+        if not isinstance(root, str) or not root:
+            root = "."
+        root_p = os.path.expanduser(root)
+        items: list = []
+        count = 0
+        for dirpath, dirnames, filenames in os.walk(root_p):
+            dirnames[:] = [d for d in dirnames
+                           if d not in (".git", "node_modules",
+                                        "__pycache__", ".venv", "venv")]
+            for fn in sorted(filenames):
+                fp = os.path.join(dirpath, fn)
+                try:
+                    st = os.stat(fp)
+                except OSError:
+                    continue
+                items.append((os.path.relpath(fp, root_p),
+                              st.st_mtime_ns, st.st_size))
+                count += 1
+                if count >= 512:
+                    break
+            if count >= 512:
+                break
+        return ("tree", tuple(items))
     if tool not in ("read_file", "file_info", "list_dir"):
         return None
     path = args.get("path")
     if not isinstance(path, str) or not path:
         return None
-    import os
     try:
         st = os.stat(os.path.expanduser(path))
     except OSError:
@@ -301,6 +331,10 @@ class Speculator:
         # and the audit log would record spec.miss before spec.hit for
         # what was actually a single legitimate cache hit.
         with self._lock:
+            # TTL expiry HERE too (it only ran inside speculate()): an
+            # entry could be served long past CACHE_TTL_TURNS if no new
+            # speculation round happened in between.
+            self._expire_locked()
             entry = self._cache.pop(key, None)
             if entry is not None and entry.fingerprint is not None \
                     and _path_fingerprint(tool, args) != entry.fingerprint:

@@ -11,6 +11,13 @@ The model returned no text and no tool calls; the agent appended an empty
 assistant message and reported success. Now an empty reply is retried once
 on the SAME model with the SAME messages, and a second empty reply ends the
 turn with an error that names the model (and the finish reason).
+
+One exception: a second empty reply with finish_reason length/max_tokens
+means the model burned its whole budget thinking and was truncated before
+any output. Retrying identical messages would deterministically reproduce
+that, so the agent appends a one-time runtime note ("be concise…") and
+continues the turn with a fresh budget. The nudge happens at most once per
+turn; if the model is still empty after it, the turn errors as above.
 """
 
 import dataclasses
@@ -186,15 +193,42 @@ def test_whitespace_only_reply_counts_as_empty(agent, monkeypatch):
 
 def test_reasoning_only_counts_as_empty_but_keeps_reasoning(agent,
                                                             monkeypatch):
+    # 2nd empty reply is finish_reason="length" (truncated while thinking,
+    # before any output): instead of erroring, the agent appends a one-time
+    # runtime nudge and continues — a 3rd call that answers must succeed,
+    # with all reasoning preserved.
     fake = FakeChat([_empty("stop", reasoning="first thoughts"),
-                     _empty("length", reasoning="second thoughts")])
+                     _empty("length", reasoning="second thoughts"),
+                     _text("recovered answer")])
     monkeypatch.setattr(agent_mod, "chat_stream", fake)
     turn = _run(agent, PROMPT)
-    assert len(fake.calls) == 2
-    assert turn.error and MODEL_LABEL in turn.error
-    assert "finish reason: length" in turn.error
+    assert len(fake.calls) == 3
+    assert not turn.error
+    assert turn.assistant_text == "recovered answer"
     assert "first thoughts" in turn.reasoning
     assert "second thoughts" in turn.reasoning
+    # the 3rd call carried the runtime nudge
+    assert "RUNTIME NOTE" in fake.calls[2]["messages"]
+    assert "truncated" in fake.calls[2]["messages"]
+    _assert_history_valid(agent)
+
+
+def test_truncation_nudge_only_once_then_errors(agent, monkeypatch):
+    # Still empty (length) after the one-time nudge: the empty-reply guard
+    # must error rather than loop forever. Sequence: empty -> retry ->
+    # empty(length) -> nudge -> empty(length) -> retry -> empty(length)
+    # -> error naming the finish reason.
+    fake = FakeChat([_empty("stop", reasoning="one"),
+                     _empty("length", reasoning="two"),
+                     _empty("length", reasoning="three"),
+                     _empty("length", reasoning="four")])
+    monkeypatch.setattr(agent_mod, "chat_stream", fake)
+    turn = _run(agent, PROMPT)
+    assert len(fake.calls) == 4
+    assert turn.error and MODEL_LABEL in turn.error
+    assert "finish reason: length" in turn.error
+    for word in ("one", "two", "three", "four"):
+        assert word in turn.reasoning
     assert agent.messages[-1]["role"] == "user"
     _assert_history_valid(agent)
 

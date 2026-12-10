@@ -168,9 +168,20 @@ def next_run_after(expr: str, after: datetime) -> datetime:
 
     Day-of-month / day-of-week follow standard cron semantics: when both
     are restricted (not ``*``) a day matches if EITHER matches.
+
+    DST-safe: the result's ``.timestamp()`` is ALWAYS strictly greater
+    than ``after.timestamp()``. Naive wall-clock arithmetic otherwise
+    goes backwards at fall-back: 01:15 fold=1 (EST) + 1min computes
+    01:16 fold=0 (EDT, an hour earlier in absolute time), storing a
+    next_run in the past that refires on every scheduler poll until the
+    repeated hour ends. At the repeated hour the fold=1 (second)
+    occurrence is returned when the first has already passed. Nonexistent
+    spring-forward wall times (02:30) resolve by their pre-transition
+    offset (i.e. they fire at 03:30 local) — still monotonic.
     """
     (mins, hours, doms, months, dows,
      dom_restricted, dow_restricted) = _parse(expr)
+    after_ts = after.timestamp()
     t = after.replace(second=0, microsecond=0) + timedelta(minutes=1)
     # 8 years + slack: Feb 29 can be 8 years away (2096 -> 2104); a
     # one-year window rejected "0 0 29 2 *" in every non-leap stretch.
@@ -205,6 +216,19 @@ def next_run_after(expr: str, after: datetime) -> datetime:
         if t.minute not in mins:
             t += timedelta(minutes=1)
             continue
+        # Wall-clock match — but is it in the ABSOLUTE future? At fall-back
+        # the fold=0 occurrence of 01:xx is already past when `after` is
+        # in the fold=1 hour; the fold=1 occurrence is the real next run.
+        if t.timestamp() <= after_ts:
+            if t.fold == 0:
+                t2 = t.replace(fold=1)
+                if t2.timestamp() > after_ts and t2.timestamp() != t.timestamp():
+                    return t2
+            # Absolute jump to just after `after` (correct local fold via
+            # fromtimestamp in t's tz), then keep searching from there.
+            t = datetime.fromtimestamp(after_ts + 60, tz=t.tzinfo)
+            t = t.replace(second=0, microsecond=0)
+            continue
         return t
     raise ValueError(f"no run of {expr!r} within 8 years")
 
@@ -235,6 +259,7 @@ class CronScheduler:
         self._stop = threading.Event()
         self._wake = threading.Event()  # poke: instant wake when work arrives
         self._thread: Optional[threading.Thread] = None
+        self._live_procs: dict[int, subprocess.Popen] = {}  # cron_id -> proc
         # Survive restarts: recompute next_run from now so stale values
         # (e.g. the machine was down) never fire a flood of backfill runs.
         self.recompute_all()
@@ -277,8 +302,28 @@ class CronScheduler:
             self._conn.commit()
             removed = cur.rowcount > 0
         if removed:
+            # A removed cron must not keep running to completion.
+            self._kill_live(cron_id)
             self.poke()
         return removed
+
+    def _kill_live(self, cron_id: int) -> None:
+        """SIGKILL an in-flight run's process group (remove/disable)."""
+        proc = self._live_procs.pop(cron_id, None)
+        if proc is None:
+            return
+        try:
+            if proc.poll() is not None:
+                return
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
 
     def set_enabled(self, cron_id: int, enabled: bool) -> bool:
         with self._lock:
@@ -287,6 +332,8 @@ class CronScheduler:
                 (1 if enabled else 0, cron_id))
             self._conn.commit()
             changed = cur.rowcount > 0
+        if changed and not enabled:
+            self._kill_live(cron_id)
         if changed:
             self.poke()
         return changed
@@ -304,14 +351,26 @@ class CronScheduler:
             return [dict(r) for r in cur.fetchall()]
 
     def recompute_all(self) -> int:
-        """Recompute next_run for every enabled cron, relative to now."""
+        """Recompute next_run for every enabled cron, relative to now.
+
+        One coalesced catch-up exception: a slot that went due while the
+        agent was DOWN (next_run in the past, never run) is left due, so
+        the first run_due() fires it exactly once and the post-run advance
+        moves strictly past now. Recomputing it away silently skipped
+        e.g. a monthly job for a whole month after one restart on the 1st.
+        (Bounded: exactly one catch-up run, never a backfill flood.)"""
         now_dt = datetime.now()
+        now_ts = now_dt.timestamp()
         count = 0
         with self._lock:
             cur = self._conn.execute(
-                "SELECT id, cron_expr FROM crons WHERE enabled = 1")
+                "SELECT id, cron_expr, last_run, next_run FROM crons"
+                " WHERE enabled = 1")
             rows = cur.fetchall()
             for r in rows:
+                nr, lr = r["next_run"], r["last_run"]
+                if nr is not None and nr <= now_ts and (lr is None or lr < nr):
+                    continue  # leave due: fires once on first run_due
                 try:
                     nxt = next_run_after(r["cron_expr"], now_dt).timestamp()
                 except ValueError:
@@ -345,19 +404,37 @@ class CronScheduler:
 
     def _run_cron(self, cron: dict) -> None:
         """Run one cron command as a real subprocess; record the result."""
+        import tempfile
         started_at = time.time()
+        exit_code = 125
+        out = ""
+        proc = None
+        # Spool output to temp files: communicate() buffered ALL of it in
+        # RAM first (a chatty cron for 120s could OOM the agent before
+        # the tail-trim at record time ever applied).
+        out_fh = tempfile.TemporaryFile()
+        err_fh = tempfile.TemporaryFile()
+
+        def _tail(fh) -> str:
+            try:
+                fh.flush()
+                size = fh.seek(0, os.SEEK_END)
+                fh.seek(max(0, size - 65536))
+                return fh.read().decode("utf-8", "replace")
+            except Exception:
+                return ""
+
         try:
             # Own process group: on timeout subprocess.run() killed only
             # the shell, leaving backgrounded children running forever.
             proc = subprocess.Popen(
                 cron["command"], shell=True,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, encoding="utf-8", errors="replace",
+                stdout=out_fh, stderr=err_fh,
                 **({"start_new_session": True} if os.name == "posix" else {}))
+            self._live_procs[cron["id"]] = proc
             try:
-                stdout, stderr = proc.communicate(timeout=RUN_TIMEOUT)
+                proc.communicate(timeout=RUN_TIMEOUT)
                 exit_code = proc.returncode
-                out = (stdout or "") + (stderr or "")
             except subprocess.TimeoutExpired:
                 try:
                     if os.name == "posix":
@@ -370,24 +447,31 @@ class CronScheduler:
                     except OSError:
                         pass
                 try:
-                    stdout, stderr = proc.communicate(timeout=5)
+                    proc.communicate(timeout=5)
                 except subprocess.TimeoutExpired:
-                    for stream in (proc.stdout, proc.stderr):
-                        try:
-                            stream.close()
-                        except Exception:
-                            pass
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
                     try:
                         proc.wait(timeout=1)
                     except Exception:
                         pass
-                    stdout, stderr = "", ""
                 exit_code = 124
-                out = ((stdout or "") + (stderr or "")
-                       + f"\n[TIMED OUT after {RUN_TIMEOUT}s]")
+            out = _tail(out_fh) + _tail(err_fh)
+            if exit_code == 124:
+                out += f"\n[TIMED OUT after {RUN_TIMEOUT}s]"
         except Exception as e:  # noqa: BLE001 — never let cron die silently
             exit_code = 125
             out = f"[failed to launch: {e}]"
+        finally:
+            if proc is not None:
+                self._live_procs.pop(cron["id"], None)
+            for fh in (out_fh, err_fh):
+                try:
+                    fh.close()
+                except Exception:
+                    pass
         # Advance to the next slot strictly after now.
         try:
             nxt = next_run_after(cron["cron_expr"],
@@ -421,11 +505,20 @@ class CronScheduler:
                 "SELECT * FROM crons WHERE enabled = 1 AND next_run <= ?",
                 (now,))
             due = [dict(r) for r in cur.fetchall()]
+            # Atomic CAS claim: only the scheduler whose UPDATE still
+            # matches the SELECTed next_run wins the slot. Two scheduler
+            # instances/processes on one DB both SELECTing the same due
+            # row previously BOTH ran it (unconditional UPDATE by id).
+            claimed: list[dict] = []
             for cron in due:
-                self._conn.execute(
-                    "UPDATE crons SET next_run = ? WHERE id = ?",
+                cur = self._conn.execute(
+                    "UPDATE crons SET next_run = ? WHERE id = ?"
+                    " AND next_run = ?",
                     (max(claim_until, (cron.get("next_run") or 0) + 1),
-                     cron["id"]))
+                     cron["id"], cron.get("next_run")))
+                if cur.rowcount == 1:
+                    claimed.append(cron)
+            due = claimed
             if due:
                 self._conn.commit()
         for cron in due:

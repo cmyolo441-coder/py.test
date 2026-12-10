@@ -63,7 +63,8 @@ def _truncate_tool_results(msgs: list) -> int:
 
     Returns the number of results truncated. Mutates the (copied) list.
     """
-    tool_idx = [i for i, m in enumerate(msgs) if m.get("role") == "tool"]
+    tool_idx = [i for i, m in enumerate(msgs)
+                if isinstance(m, dict) and m.get("role") == "tool"]
     n = 0
     for rank, i in enumerate(reversed(tool_idx)):
         cap = _NEWEST_VERBATIM_CAP if rank < 2 else _OLDER_RESULT_CAP
@@ -84,9 +85,14 @@ def _droppable_groups(msgs: list) -> list[list[int]]:
     n = len(msgs)
     groups: list[list[int]] = []
     i = 1
-    first_user_seen = (n > 0 and msgs[0].get("role") == "user")
+
+    def _role_at(j: int):
+        m = msgs[j]
+        return m.get("role") if isinstance(m, dict) else None
+
+    first_user_seen = (n > 0 and _role_at(0) == "user")
     while i < n:
-        role = msgs[i].get("role")
+        role = _role_at(i)
         if role == "user" and not first_user_seen:
             first_user_seen = True   # task framing: never dropped
             i += 1
@@ -96,14 +102,13 @@ def _droppable_groups(msgs: list) -> list[list[int]]:
             i += 1
         elif role == "user":
             j = i + 1
-            while j < n and msgs[j].get("role") in ("assistant", "tool",
-                                                    "system"):
+            while j < n and _role_at(j) in ("assistant", "tool", "system"):
                 j += 1
             groups.append(list(range(i, j)))
             i = j
         elif role == "assistant":
             j = i + 1
-            while j < n and msgs[j].get("role") == "tool":
+            while j < n and _role_at(j) == "tool":
                 j += 1
             groups.append(list(range(i, j)))
             i = j
@@ -150,7 +155,55 @@ def bound_prompt(model_msgs: list,
         for i in sorted((g - shift for g in group), reverse=True):
             del msgs[i]
         shift += len(group)
-    return msgs
+    return _drop_orphan_tools(msgs)
+
+
+def _drop_orphan_tools(msgs: list) -> list:
+    """Enforce tool pairing on the bounded copy: drop tool messages whose
+    call no PRECEDING kept assistant issued (groups absorb only
+    CONSECUTIVE tools, so a system message between assistant and its
+    tool result split them — dropping the assistant group orphaned the
+    preserved final tool), and strip assistant tool_calls entries whose
+    response was dropped. Sequential, duplicate responses dropped."""
+    if not any(isinstance(m, dict) for m in msgs):
+        return msgs
+    pending: list[str] = []
+    answered: set[str] = set()
+    kept_tools: list[int] = []
+    for idx, m in enumerate(msgs):
+        if not isinstance(m, dict):
+            continue
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                if isinstance(tc, dict) and tc.get("id"):
+                    pending.append(str(tc["id"]))
+        elif m.get("role") == "tool":
+            tid = str(m.get("tool_call_id", ""))
+            if tid in pending:
+                pending.remove(tid)
+                answered.add(tid)
+                kept_tools.append(idx)
+    kept_set = set(kept_tools)
+    out: list = []
+    for idx, m in enumerate(msgs):
+        if isinstance(m, dict) and m.get("role") == "tool":
+            if idx in kept_set:
+                out.append(m)
+            continue
+        if isinstance(m, dict) and m.get("tool_calls"):
+            tcs = [tc for tc in m["tool_calls"]
+                   if isinstance(tc, dict)
+                   and str(tc.get("id", "")) in answered]
+            if len(tcs) != len(m["tool_calls"]):
+                m = dict(m)
+                if tcs:
+                    m["tool_calls"] = tcs
+                else:
+                    m.pop("tool_calls", None)
+            out.append(m)
+            continue
+        out.append(m)
+    return out
 
 
 # ---------------------------------------------------------------------------

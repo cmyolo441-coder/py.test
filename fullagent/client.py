@@ -55,6 +55,11 @@ RATE_LIMIT_MAX_WAIT = 60.0
 # reset the per-attempt deadline), so a swarm of subagents could sit in
 # "running/retrying" indefinitely and the parent turn looked dead.
 RATE_LIMIT_MAX_TOTAL_WAIT = 600.0
+# Backstop attempt cap: with a minimum-delay floor the 600s budget always
+# terminates the loop, but a pathological delay source (Retry-After: 0
+# forever made rate_waited never grow — >1.9M calls in 5s in repro) must
+# also be bounded by COUNT, not only by seconds waited.
+RATE_LIMIT_MAX_ATTEMPTS = 20
 # Fail fast on TCP/TLS connect; the (long) read budget stays untouched for
 # slow streams. A dead provider hangs 10s here, not the full 300s timeout.
 CONNECT_TIMEOUT = 10.0
@@ -163,13 +168,19 @@ def _parse_retry_after(value: Any) -> float | None:
 
 
 def _rate_limit_delay(error: APIError, attempt: int) -> float:
-    """Prefer the server's wait hint; otherwise use capped exponential backoff."""
+    """Prefer the server's wait hint; otherwise use capped exponential backoff.
+
+    The hint is honored as sent (Retry-After: 0 means retry now — a
+    legitimate response to a transient burst). The unbounded-loop fix
+    lives in the CALLERS: RATE_LIMIT_MAX_ATTEMPTS bounds the count even
+    when every wait is 0.0 (rate_waited alone never grew), and the sleep
+    is truncated to the remaining total budget before sleeping."""
+    floor = min(RATE_LIMIT_MAX_WAIT,
+                RATE_LIMIT_BASE_WAIT * (2 ** min(attempt, 8)))
     if error.retry_after is not None:
         return max(0.0, min(float(error.retry_after), 3600.0))
-    base = min(RATE_LIMIT_MAX_WAIT,
-               RATE_LIMIT_BASE_WAIT * (2 ** min(attempt, 8)))
     return min(RATE_LIMIT_MAX_WAIT,
-               base + random.uniform(0.0, min(2.0, base * 0.2)))
+               floor + random.uniform(0.0, min(2.0, floor * 0.2)))
 
 
 def _is_rate_limited(error: APIError) -> bool:
@@ -203,11 +214,18 @@ def _is_permanent_error(error: APIError) -> bool:
 
 def _wait_for_rate_limit(error: APIError, attempt: int,
                          should_cancel: Callable[[], bool] | None,
-                         on_status: Callable[[str], None] | None = None
+                         on_status: Callable[[str], None] | None = None,
+                         budget_remaining: float | None = None
                          ) -> float:
     """Sleep out a rate limit; returns the seconds waited so callers can
-    enforce RATE_LIMIT_MAX_TOTAL_WAIT across consecutive 429s."""
+    enforce RATE_LIMIT_MAX_TOTAL_WAIT across consecutive 429s.
+
+    The sleep is TRUNCATED to budget_remaining BEFORE sleeping: a single
+    Retry-After: 3600 hint used to sleep the full hour before the 600s
+    cap check ever ran."""
     delay = _rate_limit_delay(error, attempt)
+    if budget_remaining is not None:
+        delay = min(delay, max(0.0, budget_remaining))
     if on_status:
         try:
             on_status(f"Rate limit reached (429); retrying in "
@@ -340,6 +358,16 @@ class StreamResult:
 
 
 _tc_fallback_seq = [0]
+_tc_fallback_lock = threading.Lock()
+
+
+def _next_fallback_tc_id() -> str:
+    """Process-unique fallback tool-call id (shared by normalize and the
+    streaming accumulator — per-turn call_{idx} ids collided across
+    turns and the wire sanitizer dropped the later call+response)."""
+    with _tc_fallback_lock:
+        _tc_fallback_seq[0] += 1
+        return f"call_auto_{_tc_fallback_seq[0]}"
 
 
 def normalize_tool_call(tc: Any) -> dict | None:
@@ -389,8 +417,7 @@ def normalize_tool_call(tc: Any) -> dict | None:
             arguments = str(args)
     tc_id = tc.get("id")
     if not isinstance(tc_id, str) or not tc_id:
-        _tc_fallback_seq[0] += 1
-        tc_id = f"call_auto_{_tc_fallback_seq[0]}"
+        tc_id = _next_fallback_tc_id()
     return {"id": tc_id,
             "type": "function",
             "function": {"name": name, "arguments": arguments}}
@@ -2323,6 +2350,8 @@ def chat_stream(provider: Provider, model: Model, effort: Effort,
     on_reasoning_w = _mark_emitted(on_reasoning)
     on_tool_args_w = _mark_emitted_args(on_tool_args)
 
+    last_err: APIError | None = None
+    heal_attempts = 0
     for overflow_attempt in range(OVERFLOW_RETRIES + OVERFLOW_SHRINKS + 1):
         try:
             payload = build_payload(model, current_effort, messages, tools,
@@ -2350,6 +2379,7 @@ def chat_stream(provider: Provider, model: Model, effort: Effort,
                               raw_tokens=sent_raw)
             return result
         except APIError as e:
+            last_err = e
             # reasoning_content validation — heal history and retry once,
             # but NEVER after output already streamed (see `streamed`)
             if _is_duplicate_field_error(e) and not streamed["out"]:
@@ -2392,8 +2422,9 @@ def chat_stream(provider: Provider, model: Model, effort: Effort,
                 invalid_retried = True
                 continue
             healed = _heal_overflow(model, current_effort, e,
-                                    overflow_attempt, sent_raw)
+                                    heal_attempts, sent_raw)
             if healed is not None:
+                heal_attempts += 1
                 current_effort = healed
                 continue
             # clamping cannot help — the input itself is too big. Let the
@@ -2407,7 +2438,9 @@ def chat_stream(provider: Provider, model: Model, effort: Effort,
     # retries exhausted — surface the last overflow error
     raise APIError(
         f"conversation is too large for {model.label} even after "
-        f"re-clamping — start a new session (/new) or rewind (/rewind)")
+        f"re-clamping — start a new session (/new) or rewind (/rewind)"
+        + (f" (last provider error: {last_err})" if last_err else "")
+    ) from last_err
 
 
 OVERFLOW_RETRIES = 2   # re-clamp-and-retry attempts (input still fits)
@@ -2500,8 +2533,14 @@ def _chat_stream_with_retries(
         except APIError as e:
             last_error = e
             if _is_rate_limited(e) and not emitted["out"]:
+                if rate_attempt >= RATE_LIMIT_MAX_ATTEMPTS:
+                    raise APIError(
+                        f"rate limit persisted for {rate_attempt} "
+                        "attempts — giving up instead of retrying "
+                        "forever") from e
                 rate_waited += _wait_for_rate_limit(
-                    e, rate_attempt, should_cancel, on_status)
+                    e, rate_attempt, should_cancel, on_status,
+                    budget_remaining=RATE_LIMIT_MAX_TOTAL_WAIT - rate_waited)
                 if rate_waited >= RATE_LIMIT_MAX_TOTAL_WAIT:
                     raise APIError(
                         f"rate limit persisted for "
@@ -2625,10 +2664,15 @@ def _chat_stream_once(url: str, headers: dict, payload: dict,
                          stream=True, timeout=_timeouts(timeout))
         if r.status_code != 200:
             # error bodies are small, but a hostile server could still
-            # stall .text until the read timeout — keep it guarded too
-            body = r.text
-            retry_after = _parse_retry_after(r.headers.get("Retry-After"))
-            r.close()  # release the pooled connection on the error path
+            # stall .text until the read timeout — keep it guarded too.
+            # The close MUST be in a finally: a .text read raising (e.g.
+            # ReadTimeout mid-body) used to leak the pooled connection.
+            try:
+                body = r.text
+                retry_after = _parse_retry_after(
+                    r.headers.get("Retry-After"))
+            finally:
+                r.close()  # release the pooled connection on the error path
             raise APIError(_extract_error_message(body, r.status_code),
                            status=r.status_code, retry_after=retry_after)
         return r
@@ -2931,11 +2975,14 @@ def _chat_stream_once(url: str, headers: dict, payload: dict,
         if not acc.name:
             continue
         result.tool_calls.append({
-            "id": acc.id or f"call_{idx}",
+            "id": acc.id or _next_fallback_tc_id(),
             "type": "function",
             "function": {"name": acc.name, "arguments": acc.arguments},
         })
 
+    # Canonicalize once at the boundary so every consumer (agent pending
+    # loop, assistant_message) sees the same ids normalize() assigns.
+    result.normalize()
     # Post-loop: the stall timer is stopped by the finally above.
     return result
 
@@ -3202,8 +3249,14 @@ def _post_blocking(url: str, headers: dict, payload: dict,
             raise
         except APIError as e:
             if _is_rate_limited(e):
+                if rate_attempt >= RATE_LIMIT_MAX_ATTEMPTS:
+                    raise APIError(
+                        f"rate limit persisted for {rate_attempt} "
+                        "attempts — giving up instead of retrying "
+                        "forever") from e
                 rate_waited += _wait_for_rate_limit(
-                    e, rate_attempt, should_cancel, on_status)
+                    e, rate_attempt, should_cancel, on_status,
+                    budget_remaining=RATE_LIMIT_MAX_TOTAL_WAIT - rate_waited)
                 if rate_waited >= RATE_LIMIT_MAX_TOTAL_WAIT:
                     raise APIError(
                         f"rate limit persisted for "
@@ -3220,6 +3273,28 @@ def _post_blocking(url: str, headers: dict, payload: dict,
                 attempt += 1
                 continue
             raise
+        except requests.exceptions.Timeout as e:
+            # Body-read timeouts (resp.text/.json/.content raising AFTER
+            # the POST succeeded) used to escape RAW — chat_blocking only
+            # converts APIError, so callers saw bare requests exceptions
+            # with no retry. Same policy as the POST itself.
+            last_error = e
+            if attempt < MAX_RETRIES - 1:
+                _sleep_capped_cancellable(_backoff(attempt), deadline,
+                                          should_cancel)
+                attempt += 1
+                continue
+            raise APITimeoutError(
+                f"request timed out after {timeout:g}s") from e
+        except (requests.exceptions.ConnectionError,
+                requests.exceptions.ChunkedEncodingError) as e:
+            last_error = e
+            if attempt < MAX_RETRIES - 1:
+                _sleep_capped_cancellable(_backoff(attempt), deadline,
+                                          should_cancel)
+                attempt += 1
+                continue
+            raise APIError(f"connection failed: {e}") from e
         finally:
             resp.close()
     raise APIError(str(last_error))  # unreachable, keeps type checkers calm
@@ -3249,6 +3324,8 @@ def chat_blocking(provider: Provider, model: Model, effort: Effort,
     shrinks_used = 0
     healed_dup = False
 
+    last_err: APIError | None = None
+    heal_attempts = 0
     for overflow_attempt in range(OVERFLOW_RETRIES + OVERFLOW_SHRINKS + 1):
         try:
             payload = build_payload(model, current_effort, messages, tools,
@@ -3268,6 +3345,7 @@ def chat_blocking(provider: Provider, model: Model, effort: Effort,
                                   should_cancel=should_cancel,
                                   on_status=on_status)
         except APIError as err:
+            last_err = err
             if _is_duplicate_field_error(err):
                 if healed_dup:
                     raise _duplicate_field_failure(err) from err
@@ -3284,8 +3362,9 @@ def chat_blocking(provider: Provider, model: Model, effort: Effort,
                     f"{err} — history was sanitized but provider still "
                     f"rejects. Try /new or /rewind.") from err
             healed = _heal_overflow(model, current_effort, err,
-                                    overflow_attempt, sent_raw)
+                                    heal_attempts, sent_raw)
             if healed is not None:
+                heal_attempts += 1
                 current_effort = healed
                 continue
             if (is_context_overflow(str(err)) and on_overflow is not None
@@ -3300,7 +3379,9 @@ def chat_blocking(provider: Provider, model: Model, effort: Effort,
 
     raise APIError(
         f"conversation is too large for {model.label} even after "
-        f"re-clamping — start a new session (/new) or rewind (/rewind)")
+        f"re-clamping — start a new session (/new) or rewind (/rewind)"
+        + (f" (last provider error: {last_err})" if last_err else "")
+    ) from last_err
 
 
 def chat_with_retry(provider: Provider, model: Model, effort: Effort,
@@ -3323,8 +3404,15 @@ def chat_with_retry(provider: Provider, model: Model, effort: Effort,
         except APIError as err:
             if not _is_rate_limited(err):
                 raise
+            if "rate limit persisted" in str(err):
+                raise  # inner layer already exhausted its whole budget
+            if rate_attempt >= RATE_LIMIT_MAX_ATTEMPTS:
+                raise APIError(
+                    f"rate limit persisted for {rate_attempt} attempts "
+                    "— giving up instead of retrying forever") from err
             rate_waited += _wait_for_rate_limit(
-                err, rate_attempt, should_cancel, on_status)
+                err, rate_attempt, should_cancel, on_status,
+                budget_remaining=RATE_LIMIT_MAX_TOTAL_WAIT - rate_waited)
             if rate_waited >= RATE_LIMIT_MAX_TOTAL_WAIT:
                 raise APIError(
                     f"rate limit persisted for {rate_waited:.0f}s — "

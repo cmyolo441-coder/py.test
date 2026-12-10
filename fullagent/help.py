@@ -150,6 +150,8 @@ def build_turn_summary(turn) -> dict:
         if name and name not in tools_used:
             tools_used.append(name)
         args = getattr(ev, "args", {}) or {}
+        if not isinstance(args, dict):
+            args = {}  # resumed/foreign events can carry non-dict args
         for key in ("path", "file", "filename", "target"):
             val = args.get(key)
             if val and val not in files_changed:

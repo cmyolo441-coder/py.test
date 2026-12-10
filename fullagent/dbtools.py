@@ -71,6 +71,28 @@ def _connect_readonly(p: Path) -> sqlite3.Connection:
     uri = "file:" + quote(p.as_posix(), safe="/") + "?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     _arm_deadline(conn)
+    # Defense-in-depth authorizer (mode=ro already blocks writes on this
+    # build, verified): deny ATTACH, extension loading / file-reading
+    # SQL functions where a build provides them, and writable_schema.
+    def _authorizer(action, arg1, arg2, _db, _src):
+        try:
+            if action == getattr(sqlite3, "SQLITE_ATTACH", 16):
+                return sqlite3.SQLITE_DENY
+            if action == getattr(sqlite3, "SQLITE_FUNCTION", 31):
+                if str(arg2 or "").lower() in (
+                        "load_extension", "readfile", "writefile"):
+                    return sqlite3.SQLITE_DENY
+            if action == getattr(sqlite3, "SQLITE_PRAGMA", 19):
+                if str(arg1 or "").lower() == "writable_schema":
+                    return sqlite3.SQLITE_DENY
+        except Exception:
+            pass
+        return sqlite3.SQLITE_OK
+
+    try:
+        conn.set_authorizer(_authorizer)
+    except Exception:
+        pass
     return conn
 
 

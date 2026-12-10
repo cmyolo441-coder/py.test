@@ -51,7 +51,11 @@ class Conductor:
             return ""
 
     def _layers(self, prompt: str) -> Tuple[List[Directive], str]:
-        key = hashlib.sha256(prompt.encode("utf-8", "replace")).hexdigest()
+        # Cache key includes digest_chars: the cached digest is computed
+        # with the FIRST instance's budget, so two conductors with
+        # different digest_chars returned byte-identical wires.
+        key = (hashlib.sha256(prompt.encode("utf-8", "replace")).hexdigest()
+               + f":{self.digest_chars}")
         with self._lock:
             hit = _CACHE.get(key)
         if hit is not None:

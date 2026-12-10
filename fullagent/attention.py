@@ -213,15 +213,22 @@ class AttentionEconomy:
                 out[name] = (f"\n[…trimmed by the attention auction — "
                              f"{len(text):,} chars wanted, 0 allocated]")
                 continue
-            head = int(limit * _KEEP_HEAD)
-            tail = limit - head
-            trimmed = text[:head]
-            if tail > 0:
-                trimmed += "\n…\n" + text[-tail:]
-            out[name] = (trimmed
-                         + f"\n[…trimmed by the attention auction — "
-                           f"{len(text):,} chars wanted, {limit:,} "
-                           f"allocated]")
+            # Reserve separator + marker INSIDE the limit: the old
+            # head+tail+marker summed to limit + ~70 chars, so enforced
+            # output systematically exceeded the auction budget.
+            marker = (f"\n[…trimmed by the attention auction — "
+                      f"{len(text):,} chars wanted, {limit:,} allocated]")
+            avail = max(0, limit - len(marker))
+            if avail <= 0:
+                out[name] = marker[:limit]
+                continue
+            head = int(avail * _KEEP_HEAD)
+            tail = avail - head
+            if tail > 3:
+                trimmed = text[:head] + "\n…\n" + text[-(tail - 3):]
+            else:
+                trimmed = text[:avail]
+            out[name] = trimmed + marker
         return out
 
     def format_last(self) -> str:

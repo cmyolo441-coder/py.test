@@ -96,9 +96,19 @@ def fresh_context_snippet(fresh_text: str, old_string: str,
         old_lines = old_string.splitlines()
         n = len(old_lines)
         best_ratio, best_i = 0.0, None
+        # Fixed seq2 (the needle) so its index is built once, with
+        # quick_ratio pruning — a fresh full matcher per candidate line
+        # on a big file took seconds before the caller even saw the
+        # original error (same pattern as editfallback._best_guess_context).
+        _sm = difflib.SequenceMatcher(None)
+        _sm.set_seq2(old_string)
         for i in range(max(0, len(lines) - n + 1)):
             cand = "\n".join(lines[i:i + n]) if n else ""
-            r = difflib.SequenceMatcher(None, old_string, cand).ratio()
+            _sm.set_seq1(cand)
+            if (_sm.real_quick_ratio() <= best_ratio
+                    or _sm.quick_ratio() <= best_ratio):
+                continue
+            r = _sm.ratio()
             if r > best_ratio:
                 best_ratio, best_i = r, i
         if best_i is not None and best_ratio >= 0.4:

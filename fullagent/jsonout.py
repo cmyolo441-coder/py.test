@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 from typing import Any, Dict, List, Optional
 
@@ -239,6 +240,17 @@ def emit_json(obj: Dict[str, Any]) -> None:
     line = _dumps_line(obj)
     try:
         print(line)
+        sys.stdout.flush()
+        return
+    except BrokenPipeError:
+        # `prog --output-format json | head`: exit silently (the reader
+        # is gone) instead of a traceback — redirect the dead stdout.
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+        except Exception:
+            pass
+        return
     except UnicodeEncodeError:
         safe = json.dumps(json.loads(line), ensure_ascii=True,
                           allow_nan=False)

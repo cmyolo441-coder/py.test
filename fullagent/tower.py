@@ -187,7 +187,10 @@ class Tower:
             brain = getattr(ag, "brain", None)
             if brain is None:
                 return {"ok": False, "error": "no brain attached"}
-            stats = brain.sleep()
+            # Serialized with web turns: bypassing _turn_lock let brain
+            # consolidation interleave with a running turn's state.
+            with self._turn_lock:
+                stats = brain.sleep()
             return {"ok": True, "slept": stats}
         text = str(payload.get("text") or "").strip()
         if not text:
@@ -281,6 +284,11 @@ class Tower:
         tower = self
 
         class Handler(BaseHTTPRequestHandler):
+            # Socket timeout: a trickling client must not pin this
+            # handler thread forever (ThreadingHTTPServer threads are
+            # otherwise unbounded in lifetime).
+            timeout = 60
+
             def log_message(self, *a):     # silence per-request noise
                 pass
 

@@ -188,7 +188,15 @@ class ParzenTuner:
             score = self._score_cache[key]
             self._last_was_cached = True
         else:
-            score = float(self.objective(config))
+            # Objective returning None/garbage used to raise TypeError
+            # straight out of step(); degrade to a failed trial instead.
+            try:
+                score = float(self.objective(config))
+                import math as _math
+                if not _math.isfinite(score):
+                    score = -1e308
+            except (TypeError, ValueError, OverflowError):
+                score = -1e308
             self._score_cache[key] = score
             # bound memory: the cache is pure memoization — evict the
             # oldest entries first-in-first-out (dicts keep insertion

@@ -58,7 +58,9 @@ MERGE_SIMILARITY = 0.72       # token-Jaccard for near-duplicates
 MAX_PER_STORE = 512
 _MAX_STRENGTH = 1e12          # curve is already flat long before this
 
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
+# Unicode word chars (was ASCII-only: non-English memories/queries
+# tokenised to EMPTY and semantic recall silently returned nothing).
+_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 
 @functools.lru_cache(maxsize=8192)
@@ -121,7 +123,9 @@ class Memory:
         """R(t) = exp(-Δt / S) with S = S0 × (1 + strength)."""
         now = now if now is not None else time.time()
         delta = max(0.0, now - self.last_review)
-        return math.exp(-delta / (S0 * (1.0 + self.strength)))
+        # Clamp negative strength (direct construction): 1+S == 0 at
+        # S=-1 divided by zero on every recall.
+        return math.exp(-delta / (S0 * (1.0 + max(0.0, self.strength))))
 
     def review(self) -> None:
         """A recall is a review: strength up, curve flattened, schedule
@@ -228,6 +232,10 @@ class Brain:
                     or not math.isfinite(v):
                 return None
         if isinstance(m.reviews, bool) or not isinstance(m.reviews, int):
+            return None
+        # Negative strength/reviews: strength=-1 makes retention()
+        # divide by zero (S0*(1+S) == 0) on EVERY recall; -2 inverts it.
+        if m.strength < 0 or m.reviews < 0:
             return None
         if not isinstance(m.tags, list) or \
                 any(not isinstance(t, str) for t in m.tags):
@@ -360,6 +368,13 @@ class Brain:
                     continue
                 t = _tokens(m.text)
                 overlap = len(q & t)
+                # Relevance FLOOR: with zero token overlap the 0.25 base
+                # factor still ranked memories >0 — top-k returned and
+                # REVIEWED (strength ×1.6) wholly unrelated memories on
+                # every query, actively reinforcing them. No overlap,
+                # no recall.
+                if q and overlap == 0:
+                    continue
                 relevance = overlap / (len(q) + 1) if q else 0.0
                 score = m.retention() * m.importance * (0.25 + relevance)
                 scored.append((score, m))

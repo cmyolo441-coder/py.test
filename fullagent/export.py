@@ -46,14 +46,35 @@ MD_RESULT_LIMIT = 4000  # max chars for a tool result
 _KEY_PATTERNS = (
     re.compile(r"(?<![A-Za-z0-9])oc_sk_[A-Za-z0-9_.\-]{8,}"),
     re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_.\-]{8,}"),
+    re.compile(r"(?<![A-Za-z0-9])ng-[A-Za-z0-9_.\-]{8,}"),
 )
 REDACTED = "[REDACTED]"
 
 
+def _configured_key_values() -> list[str]:
+    """The exact provider key values currently configured (compared
+    in-process only, never printed/logged). Pattern-only scrubbing
+    missed non-``sk-`` provider key shapes (e.g. GWAR-.../ng-...)."""
+    try:
+        from .config import PROVIDERS
+        vals = [p.api_key for p in PROVIDERS.values()
+                if isinstance(getattr(p, "api_key", None), str)
+                and len(p.api_key) >= 8]
+        return sorted(set(vals), key=len, reverse=True)
+    except Exception:
+        return []
+
+
 def scrub_keys(text: str) -> str:
-    """Replace ``sk-...`` / ``oc_sk_...`` values with ``[REDACTED]``."""
+    """Replace key-shaped strings with ``[REDACTED]``: configured
+    provider values exactly, plus generic ``sk-``/``oc_sk_``/``ng-``
+    patterns for keys typed/pasted into the conversation."""
+    text = str(text)
+    for key in _configured_key_values():
+        if key in text:
+            text = text.replace(key, REDACTED)
     for pat in _KEY_PATTERNS:
-        text = pat.sub(REDACTED, str(text))
+        text = pat.sub(REDACTED, text)
     return text
 
 
@@ -135,12 +156,16 @@ class Exporter:
         # non-dict entries (a stray string / None in the history) used to
         # raise AttributeError out of the /export handler
         messages = [m for m in (messages or []) if isinstance(m, dict)]
-        tool_results: Dict[str, str] = {}
+        # Per-id QUEUES: duplicate tool ids (provider reuses ids across
+        # turns) overwrote earlier results — every call rendered the
+        # LAST result. Consume in order as calls are rendered below.
+        tool_results: Dict[str, List[str]] = {}
         for m in messages:
             if m.get("role") == "tool":
                 tid = str(m.get("tool_call_id", "") or "")
                 if tid:
-                    tool_results[tid] = _content_text(m.get("content"))
+                    tool_results.setdefault(tid, []).append(
+                        _content_text(m.get("content")))
 
         sections: List[Dict[str, Any]] = []
         for m in messages:
@@ -160,10 +185,11 @@ class Exporter:
                     fn = {}
                 name = str(fn.get("name", "") or "")
                 tid = str(tc.get("id", "") or "")
+                _queue = tool_results.get(tid)
                 calls.append({
                     "name": name,
                     "args": _pretty_args(fn),
-                    "result": tool_results.get(tid, ""),
+                    "result": _queue.pop(0) if _queue else "",
                 })
             if role not in ("user", "assistant", "system", "developer"):
                 role = "system"
@@ -346,11 +372,11 @@ def _atomic_write_private(path: str, text: str) -> None:
     fd, tmp = tempfile.mkstemp(dir=d, prefix=".fullagent-export-",
                                suffix=".tmp")
     try:
+        # Always 0600: a transcript holds whatever the user/tools said,
+        # and preserving an existing file's 0644 mode left exports
+        # world-readable across overwrites.
         try:
-            # keep an existing regular file's permission bits
-            st = os.stat(path)
-            if not os.path.islink(path):
-                os.fchmod(fd, st.st_mode & 0o777)
+            os.fchmod(fd, 0o600)
         except (OSError, AttributeError):
             pass
         with os.fdopen(fd, "w", encoding="utf-8") as fh:

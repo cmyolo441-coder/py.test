@@ -144,10 +144,25 @@ def _repair_tool_pairing(messages: list[dict]) -> int:
         if (isinstance(m, dict) and m.get("role") == "tool"
                 and m.get("tool_call_id")):
             answered.add(str(m["tool_call_id"]))
-    # ids issued by assistant messages (in order)
-    issued: list[str] = []
+    # Sequential scan: a tool response is valid only if its call was
+    # issued by a PRECEDING assistant message (order matters — the old
+    # global set kept a tool result placed BEFORE its call, and the
+    # retry 400'd identically). Duplicate responses to one call: the
+    # first is kept, later duplicates are strays.
+    issued_so_far: set[str] = set()
+    drop: list[int] = []
     for idx, m in enumerate(messages):
-        if not isinstance(m, dict) or m.get("role") != "assistant":
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role == "tool":
+            tid = str(m.get("tool_call_id", ""))
+            if tid in issued_so_far:
+                issued_so_far.discard(tid)
+            else:
+                drop.append(idx)
+            continue
+        if role != "assistant":
             continue
         tcs = m.get("tool_calls")
         if not tcs:
@@ -165,19 +180,14 @@ def _repair_tool_pairing(messages: list[dict]) -> int:
             # copies tool messages) — mutating them in place stripped
             # tool_calls from agent.messages and orphaned the tool
             # results that stayed there.
-            m = dict(m)
+            m2 = dict(m)
             if kept:
-                m["tool_calls"] = kept
+                m2["tool_calls"] = kept
             else:
-                m.pop("tool_calls", None)
-            messages[idx] = m
+                m2.pop("tool_calls", None)
+            messages[idx] = m2
         for tc in kept:
-            issued.append(str(tc.get("id", "")))
-    issued_set = set(issued)
-    # drop tool responses that were never issued
-    drop = [i for i, m in enumerate(messages)
-            if isinstance(m, dict) and m.get("role") == "tool"
-            and str(m.get("tool_call_id", "")) not in issued_set]
+            issued_so_far.add(str(tc.get("id", "")))
     for i in sorted(drop, reverse=True):
         del messages[i]
     return fixed + len(drop)

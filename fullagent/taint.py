@@ -164,8 +164,6 @@ class TaintAnalyzer:
             if name == s or name.startswith(s + ".") \
                     or name.endswith("." + s):
                 return True
-            if "." in s and s.endswith("." + name):
-                return True
         return False
 
     def _is_sink_name(self, name: str) -> bool:
@@ -207,10 +205,53 @@ def _analyze_impl(source: str, sources: frozenset, sinks: frozenset,
     tainted: dict[str, tuple[str, int, list[str]]] = {}
     findings: list[TaintFinding] = []
 
+    # Import-alias canonicalization: `import subprocess as sp` /
+    # `from os import system` used to evade BOTH source and sink matching
+    # (sp.run(...), system(...) matched nothing). Bound name -> canonical
+    # dotted name; every call name is canonicalized before matching.
+    _aliases: dict[str, str] = {}
+    for _n in ast.walk(tree):
+        if isinstance(_n, ast.Import):
+            for _a in _n.names:
+                _bound = _a.asname or _a.name.split(".")[0]
+                _aliases[_bound] = _a.name if _a.asname \
+                    else _a.name.split(".")[0]
+        elif isinstance(_n, ast.ImportFrom):
+            _mod = _n.module or ""
+            for _a in _n.names:
+                _bound = _a.asname or _a.name
+                _aliases[_bound] = f"{_mod}.{_a.name}" if _mod else _a.name
+
+    def _canon(name: str) -> str:
+        if not name:
+            return name
+        _parts = name.split(".")
+        if _parts[0] in _aliases:
+            _base = _aliases[_parts[0]]
+            return _base + ("." + ".".join(_parts[1:])
+                            if len(_parts) > 1 else "")
+        return name
+
+    # Function parameters are taint SOURCES (handler(req): eval(req) was
+    # the canonical miss — params were never seeded).
+    for _n in ast.walk(tree):
+        if isinstance(_n, (ast.FunctionDef, ast.AsyncFunctionDef,
+                           ast.Lambda)):
+            _args = list(getattr(_n.args, "posonlyargs", [])) \
+                + list(_n.args.args) + list(_n.args.kwonlyargs)
+            if _n.args.vararg is not None:
+                _args.append(_n.args.vararg)
+            if _n.args.kwarg is not None:
+                _args.append(_n.args.kwarg)
+            for _a in _args:
+                tainted[_a.arg] = (
+                    f"param:{_a.arg}", getattr(_n, "lineno", 0),
+                    [f"param:{_a.arg}@{getattr(_n, 'lineno', 0)}", _a.arg])
+
     def is_source_call(node: ast.expr) -> tuple[bool, str, int]:
         for sub in ast.walk(node):
             if isinstance(sub, ast.Call):
-                name = _call_name(sub)
+                name = _canon(_call_name(sub))
                 if is_source_name(name):
                     return True, name, getattr(sub, "lineno", 0)
         # Bare attribute/subscript reads of a declared source: the common
@@ -219,13 +260,28 @@ def _analyze_impl(source: str, sources: frozenset, sinks: frozenset,
         for sub in ast.walk(node):
             if isinstance(sub, ast.Attribute):
                 name = _expr_name(sub)
-                if name and is_source_name(name):
-                    return True, name, getattr(sub, "lineno", 0)
+                if name and is_source_name(_canon(name)):
+                    return True, _canon(name), getattr(sub, "lineno", 0)
+            elif isinstance(sub, ast.Subscript):
+                name = _expr_name(sub.value)
+                if name and is_source_name(_canon(name)):
+                    return True, _canon(name), getattr(sub, "lineno", 0)
         return False, "", 0
 
     def tainted_names(node: ast.expr) -> list[str]:
-        return [n.id for n in ast.walk(node)
-                if isinstance(n, ast.Name) and n.id in tainted]
+        out: list[str] = []
+        for n in ast.walk(node):
+            if isinstance(n, ast.Name) and n.id in tainted \
+                    and n.id not in out:
+                out.append(n.id)
+            elif isinstance(n, (ast.Subscript, ast.Attribute)):
+                try:
+                    _k = ast.unparse(n)
+                except Exception:
+                    continue
+                if _k in tainted and _k not in out:
+                    out.append(_k)
+        return out
 
     def note_sink(call: ast.Call, arg: ast.expr) -> None:
         """Record one finding for a tainted argument reaching a sink,
@@ -246,52 +302,120 @@ def _analyze_impl(source: str, sources: frozenset, sinks: frozenset,
                 source=sname, source_line=sline,
                 path=[f"{sname}@{sline}", f"{name}()"]))
 
-    # walk in SOURCE order, not BFS order: ast.walk visits nodes
-    # level-by-level, so a later re-assignment would be processed
-    # before an earlier sink call and report flows that never happen
-    stmts = sorted((n for n in ast.walk(tree)
-                    if isinstance(n, (ast.Assign, ast.AnnAssign,
-                                      ast.AugAssign, ast.Call))),
-                   key=lambda n: (getattr(n, "lineno", 0),
-                                  getattr(n, "col_offset", 0)))
-    for node in stmts:
+    # --- assignments (fixpoint, union semantics) -------------------------
+    # Collect every assignment-like edge (plain, annotated, augmented,
+    # for/comprehension targets, with-as, walrus) with target KEYS that
+    # include tuple-unpack elements and subscript/attribute targets
+    # (d["x"]=..., c.x=... — previously ignored entirely). Iterate to a
+    # fixpoint with UNION semantics for conditional assignments (inside
+    # if/for/while/try/with): a clean branch must not clear taint from
+    # the other branch. UNCONDITIONAL clean re-assignment still clears
+    # (`x=input(); x="safe"; eval(x)` stays clean).
+    def _target_keys(tgt) -> list[str]:
+        if isinstance(tgt, ast.Name):
+            return [tgt.id]
+        if isinstance(tgt, (ast.Tuple, ast.List)):
+            out: list[str] = []
+            for elt in tgt.elts:
+                out.extend(_target_keys(elt))
+            return out
+        if isinstance(tgt, ast.Starred):
+            return _target_keys(tgt.value)
+        if isinstance(tgt, (ast.Subscript, ast.Attribute)):
+            try:
+                return [ast.unparse(tgt)]
+            except Exception:
+                return []
+        return []
+
+    _parents: dict[int, ast.AST] = {}
+    for _n in ast.walk(tree):
+        for _ch in ast.iter_child_nodes(_n):
+            _parents[id(_ch)] = _n
+
+    def _is_conditional(node) -> bool:
+        cur = node
+        while id(cur) in _parents:
+            cur = _parents[id(cur)]
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                ast.Lambda)):
+                return False  # top of this scope: unconditional here
+            if isinstance(cur, (ast.If, ast.For, ast.AsyncFor, ast.While,
+                                ast.With, ast.AsyncWith, ast.Try,
+                                ast.TryStar, ast.comprehension)):
+                return True
+        return False
+
+    _assigns: list[tuple] = []  # (value, keys, is_aug, conditional)
+    for node in ast.walk(tree):
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            value = node.value
-            if value is None:      # bare annotation: x: int
+            if node.value is None:
                 continue
-            targets = node.targets if isinstance(node, ast.Assign) \
+            _tgts = node.targets if isinstance(node, ast.Assign) \
                 else [node.target]
-            ok, sname, sline = is_source_call(value)
-            if ok:
-                for tgt in targets:
-                    if isinstance(tgt, ast.Name):
-                        tainted[tgt.id] = (sname, sline,
-                                           [f"{sname}@{sline}",
-                                            tgt.id])
-            else:
-                # propagate: RHS uses a tainted name -> the target is
-                # tainted too. But a PLAIN re-assignment from a clean
-                # RHS clears the taint — otherwise `x = input();
-                # x = "safe"; eval(x)` would be a false positive.
-                # (AugAssign merges into the old value, so it keeps
-                # whatever taint the target already had.)
-                used = tainted_names(value)
-                for tgt in targets:
-                    if not isinstance(tgt, ast.Name):
-                        continue
-                    if used:
-                        base = tainted[used[0]]
-                        tainted[tgt.id] = (
-                            base[0], base[1],
-                            base[2] + [tgt.id])
-                    elif not isinstance(node, ast.AugAssign):
-                        tainted.pop(tgt.id, None)
-        elif isinstance(node, ast.Call):
-            name = _call_name(node)
-            if is_sink_name(name):
-                for arg in list(node.args) + \
-                        [kw.value for kw in node.keywords]:
-                    note_sink(node, arg)
+            _keys: list[str] = []
+            for _t in _tgts:
+                _keys.extend(_target_keys(_t))
+            if _keys:
+                _assigns.append((node.value, _keys,
+                                 isinstance(node, ast.AugAssign),
+                                 _is_conditional(node)))
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            _keys = _target_keys(node.target)
+            if _keys:
+                _assigns.append((node.iter, _keys, False, True))
+        elif isinstance(node, ast.comprehension):
+            _keys = _target_keys(node.target)
+            if _keys:
+                _assigns.append((node.iter, _keys, False, True))
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for _item in node.items:
+                if _item.optional_vars is not None:
+                    _keys = _target_keys(_item.optional_vars)
+                    if _keys:
+                        _assigns.append((_item.context_expr, _keys,
+                                         False, True))
+        elif isinstance(node, ast.NamedExpr):
+            _keys = _target_keys(node.target)
+            if _keys:
+                _assigns.append((node.value, _keys, False,
+                                 _is_conditional(node)))
+    _assigns.sort(key=lambda a: (getattr(a[0], "lineno", 0),
+                                 getattr(a[0], "col_offset", 0)))
+    for _pass in range(8):
+        _changed = False
+        for _value, _keys, _is_aug, _cond in _assigns:
+            _ok, _sname, _sline = is_source_call(_value)
+            _used = tainted_names(_value)
+            for _k in _keys:
+                if _ok:
+                    _new = (_sname, _sline, [f"{_sname}@{_sline}", _k])
+                elif _used:
+                    _base = tainted[_used[0]]
+                    _new = (_base[0], _base[1], _base[2] + [_k])
+                elif _is_aug or _cond:
+                    continue  # union: never clear on merge/augment
+                else:
+                    if tainted.pop(_k, None) is not None:
+                        _changed = True
+                    continue
+                if tainted.get(_k) != _new:
+                    tainted[_k] = _new
+                    _changed = True
+        if not _changed:
+            break
+
+    # --- sinks (after the fixpoint, canonical names) -----------------------
+    _calls = sorted(
+        (n for n in ast.walk(tree) if isinstance(n, ast.Call)),
+        key=lambda n: (getattr(n, "lineno", 0),
+                       getattr(n, "col_offset", 0)))
+    for node in _calls:
+        _cname = _canon(_call_name(node))
+        if is_sink_name(_cname):
+            for arg in list(node.args) + \
+                    [kw.value for kw in node.keywords]:
+                note_sink(node, arg)
     return findings
 
 

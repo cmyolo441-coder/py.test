@@ -131,6 +131,16 @@ def _indentation_insensitive_match(
     i = candidates[0]
     start = sum(len(content_lines[k]) for k in range(i))
     end = start + sum(len(content_lines[k]) for k in range(i, i + span))
+    # Exclude the final line's line-ending from the span unless the needle
+    # itself ends with a newline. Including it glued the FOLLOWING line
+    # onto the replacement whenever new_string had no trailing newline
+    # ("REPLACEDNEXTLINE") — mirroring strategy (b)'s end-at-last-token.
+    if not old.endswith("\n"):
+        last = content_lines[i + span - 1]
+        if last.endswith("\r\n"):
+            end -= 2
+        elif last.endswith("\n") or last.endswith("\r"):
+            end -= 1
     return start, end
 
 

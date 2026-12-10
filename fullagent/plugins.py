@@ -112,10 +112,14 @@ def _validate_tool(plugin_dir: str, raw: Any) -> tuple:
     timeout = raw.get("timeout")
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
         return None, f"tool {name!r}: timeout is mandatory (seconds)"
-    timeout = float(timeout)
+    # Range-check the RAW value before float(): a manifest with
+    # timeout=10**400 made float() raise OverflowError out of the whole
+    # plugin load instead of rejecting just this tool. (The comparison
+    # also rejects NaN, for which both comparisons are False.)
     if not (0 < timeout <= MAX_TIMEOUT):
         return None, (
             f"tool {name!r}: timeout must be between 0 and {MAX_TIMEOUT}s")
+    timeout = float(timeout)
     return {
         "name": name,
         "description": description.strip(),
@@ -209,6 +213,14 @@ class PluginManager:
             if plugin is None:
                 invalid[entry] = "; ".join(errors)
                 continue
+            if plugin["name"] in plugins:
+                # A second directory declaring the same manifest name used
+                # to silently shadow the first (dict overwrite) — a
+                # dropped-in dir could hijack a trusted plugin's tools.
+                invalid[entry] = (
+                    f"duplicate plugin name {plugin['name']!r} "
+                    "(another directory already provides it)")
+                continue
             plugins[plugin["name"]] = plugin
         with self._lock:
             self.plugins = plugins
@@ -219,13 +231,38 @@ class PluginManager:
         try:
             with open(self.enabled_file, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
+        except FileNotFoundError:
+            return set(discovered)  # missing file: default all-enabled
         except (OSError, ValueError):
-            return set(discovered)  # default: everything enabled
-        enabled = data.get("enabled") if isinstance(data, dict) else None
+            # CORRUPT existing file: fail CLOSED (enable none). Returning
+            # "everything enabled" here silently re-enabled plugins the
+            # user had disabled when a crash truncated the file. Preserve
+            # the corrupt bytes as .bak for inspection/repair.
+            self._preserve_corrupt_enabled()
+            return set()
+        if isinstance(data, list):
+            enabled = data
+        elif isinstance(data, dict):
+            enabled = data.get("enabled")
+        else:
+            enabled = None
         if not isinstance(enabled, list):
-            return set(discovered)
+            self._preserve_corrupt_enabled()
+            return set()
         return {n for n in enabled
                 if isinstance(n, str) and n in discovered}
+
+    def _preserve_corrupt_enabled(self) -> None:
+        try:
+            import shutil
+            shutil.copyfile(self.enabled_file,
+                            self.enabled_file + ".bak")
+            print(f"WARNING: corrupt plugin enabled-list at "
+                  f"{self.enabled_file} (backup: {self.enabled_file}.bak); "
+                  "all plugins left DISABLED until it is fixed",
+                  file=sys.stderr)
+        except OSError:
+            pass
 
     def enabled(self) -> Set[str]:
         with self._lock:
@@ -233,10 +270,28 @@ class PluginManager:
 
     # -- enable / disable -------------------------------------------------
     def _save_enabled(self) -> None:
+        # Atomic write (mkstemp in same dir + fsync + os.replace): a plain
+        # open("w") truncates in place, so a crash mid-save left a corrupt
+        # file that used to re-enable every plugin on next load.
         try:
-            os.makedirs(os.path.dirname(self.enabled_file), exist_ok=True)
-            with open(self.enabled_file, "w", encoding="utf-8") as fh:
-                json.dump({"enabled": sorted(self._enabled)}, fh, indent=2)
+            import tempfile
+            d = os.path.dirname(self.enabled_file) or "."
+            os.makedirs(d, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=d, prefix=".plugins-",
+                                       suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump({"enabled": sorted(self._enabled)}, fh,
+                              indent=2)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, self.enabled_file)
+            except OSError:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
         except OSError:
             pass  # persistence is best-effort; never break the TUI
 
@@ -277,7 +332,14 @@ def _make_handler(plugin: Dict[str, Any], tool: Dict[str, Any]):
     label = f"plugin_{plugin['name']}_{tool['name']}"
 
     def _run(**kwargs: Any) -> str:
-        if not os.path.isfile(script_path):
+        # Re-validate confinement at CALL time (discovery-time checks can
+        # be raced by swapping the script/symlink between load and run).
+        _real_dir = os.path.realpath(plugin["dir"])
+        _real_script = os.path.realpath(script_path)
+        if _real_script != _real_dir and not _real_script.startswith(
+                _real_dir + os.sep):
+            return f"ERROR: plugin script for '{label}' escapes its directory"
+        if not os.path.isfile(_real_script):
             return f"ERROR: plugin script missing for '{label}'"
         try:
             payload = json.dumps(kwargs)
@@ -289,7 +351,7 @@ def _make_handler(plugin: Dict[str, Any], tool: Dict[str, Any]):
             # (subprocess.run killed only the interpreter, orphaning any
             # helper processes the script had started)
             proc = run_in_group(
-                [sys.executable, script_path],
+                [sys.executable, _real_script],
                 input=payload,
                 text=True,
                 timeout=timeout,

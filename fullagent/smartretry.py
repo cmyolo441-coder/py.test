@@ -33,6 +33,7 @@ wait is ``base_delay * 2**(n-1)``, i.e. the first retry waits
 from __future__ import annotations
 
 import datetime
+import os
 import random
 import shlex
 import subprocess
@@ -118,44 +119,77 @@ def _run_once(command: Any, shell: bool,
     # on timeout the WHOLE process tree is killed — subprocess.run only
     # killed the direct child, so `sh -c "sleep 999 | cat"` style
     # commands left orphaned grandchildren running after every timeout.
+    # Spool output to temp files with a hard cap: communicate() buffered
+    # ALL stdout/stderr in RAM first (a noisy command for the full
+    # attempt timeout meant multi-GB strings inside the agent).
+    import tempfile
+    _CAP = 4 * 1024 * 1024
+    out_fh = tempfile.TemporaryFile()
+    err_fh = tempfile.TemporaryFile()
+
+    def _read_capped(fh) -> str:
+        try:
+            fh.flush()
+            size = fh.seek(0, os.SEEK_END)
+            if size <= _CAP:
+                fh.seek(0)
+                return fh.read().decode("utf-8", "replace")
+            fh.seek(0)
+            head = fh.read(_CAP // 2)
+            fh.seek(size - (_CAP - _CAP // 2))
+            tail = fh.read()
+            return (head.decode("utf-8", "replace")
+                    + f"\n[... output truncated: {size} bytes total ...]\n"
+                    + tail.decode("utf-8", "replace"))
+        except Exception:
+            return ""
+
     try:
         proc = subprocess.Popen(
             popen_args,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            stdout=out_fh,
+            stderr=err_fh,
             **_tree_kwargs,
             **popen_kwargs,
         )
     except FileNotFoundError:
+        out_fh.close(); err_fh.close()
         return (NOT_FOUND_RC, "",
                 f"command not found: {command!r}",
                 "command not found")
     except OSError as e:
+        out_fh.close(); err_fh.close()
         return (NOT_FOUND_RC, "", f"failed to start process: {e}",
                 "spawn failed")
     except ValueError as e:  # e.g. embedded NUL byte in an argument
+        out_fh.close(); err_fh.close()
         return (2, "", f"invalid command: {e}", "invalid command")
     try:
-        out, err = proc.communicate(timeout=timeout)
+        proc.communicate(timeout=timeout)
+        rc = proc.returncode
+        out, err = _read_capped(out_fh), _read_capped(err_fh)
+        return rc, out, err, ""
     except subprocess.TimeoutExpired:
         _kill_process_tree(proc)
         try:
-            # the tree is dead, so the pipes hit EOF promptly
-            out, err = proc.communicate(timeout=5)
+            proc.communicate(timeout=5)
         except Exception:  # noqa: BLE001 — partial output is best effort
-            out, err = "", ""
-        return (-1, out or "",
-                (err or "") + f"\n[attempt timed out after {timeout:g}s]",
+            pass
+        out, err = _read_capped(out_fh), _read_capped(err_fh)
+        return (-1, out,
+                err + f"\n[attempt timed out after {timeout:g}s]",
                 "timeout")
     except BaseException:
         # KeyboardInterrupt / cancellation mid-attempt: never leak the tree
         _kill_process_tree(proc)
         raise
-    return proc.returncode, out or "", err or "", ""
+    finally:
+        for fh in (out_fh, err_fh):
+            try:
+                fh.close()
+            except Exception:
+                pass
 
 
 def _render_output(out: str, err: str) -> str:

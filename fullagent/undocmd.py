@@ -93,6 +93,12 @@ def _restore_tree(store: Any, manifest: dict, cwd: Path) -> dict:
     skipped: list[str] = []
     kept_dirs: list[str] = []
     missing = 0
+    # load_tree now returns a {"paths": ..., "modes": ...} wrapper
+    # (legacy flat manifests normalize to empty modes there too).
+    _modes: dict = {}
+    if isinstance(manifest, dict) and isinstance(manifest.get("paths"), dict):
+        _modes = manifest.get("modes") or {}
+        manifest = manifest["paths"]
     for key, blob in manifest.items():
         p = Path(key)
         if not p.is_absolute():
@@ -134,13 +140,30 @@ def _restore_tree(store: Any, manifest: dict, cwd: Path) -> dict:
             continue  # already matches the snapshot — nothing to do
         try:
             loc.parent.mkdir(parents=True, exist_ok=True)
-            # Append, don't replace, the suffix (see snapshots.py:
-            # with_suffix("") is a no-op and would clobber the target).
-            tmp = loc.with_name(loc.name + ".undo-tmp")
+            # Unique mkstemp staging (0600) in the same dir: the old fixed
+            # "<name>.undo-tmp" path followed a PRE-PLANTED symlink there —
+            # the victim file got overwritten and the target became a
+            # symlink to it. mkstemp also preserves mode explicitly.
+            import tempfile
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(loc.parent), prefix=".undo-", suffix=".tmp")
+            tmp = Path(tmp_name)
             try:
-                tmp.write_bytes(data)
-                os.replace(tmp, loc)    # replaces a symlink, not its target
-            except OSError:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                _mv = _modes.get(key) if isinstance(_modes, dict) else None
+                if isinstance(_mv, int):
+                    mode = _mv & 0o7777
+                else:
+                    try:
+                        mode = loc.stat().st_mode & 0o777
+                    except OSError:
+                        mode = 0o644
+                os.chmod(tmp, mode)
+                os.replace(tmp, loc)  # replaces a symlink, not its target
+            except BaseException:
                 try:
                     tmp.unlink()
                 except OSError:
@@ -211,19 +234,33 @@ def undo_last(agent: Any) -> str:
     except Exception:  # noqa: BLE001 — a broken log must not crash /undo
         events = []
     target = None
-    for ev in reversed(events):
-        if getattr(ev, "type", None) != "snapshot.taken":
-            continue
-        # A poisoned event whose data is a bare string (not a dict)
-        # used to raise AttributeError on .get() and kill /undo
-        # outright; skip it like any non-matching event instead.
-        data = getattr(ev, "data", None) or {}
-        if not isinstance(data, dict):
-            continue
-        before = str(data.get("before_tool", "") or "").strip().lower()
-        if before in _FILE_MUTATION_TOOLS:
-            target = ev
+    # Window first (fast path); if no snapshot is retained in RAM, scan
+    # the full archive — undo must find the TRUE newest snapshot, not a
+    # wrong older one (or none) beyond the retention window.
+    _scan_sources = [events]
+    _iter_all = getattr(log, "iter_all_events", None)
+    if callable(_iter_all):
+        _scan_sources.append(_iter_all())
+    for _src in _scan_sources:
+        if target is not None:
             break
+        try:
+            _ev_list = list(_src)
+        except Exception:
+            continue
+        for ev in reversed(_ev_list):
+            if getattr(ev, "type", None) != "snapshot.taken":
+                continue
+            # A poisoned event whose data is a bare string (not a dict)
+            # used to raise AttributeError on .get() and kill /undo
+            # outright; skip it like any non-matching event instead.
+            data = getattr(ev, "data", None) or {}
+            if not isinstance(data, dict):
+                continue
+            before = str(data.get("before_tool", "") or "").strip().lower()
+            if before in _FILE_MUTATION_TOOLS:
+                target = ev
+                break
     if target is None:
         return _NOTHING_TO_UNDO
 

@@ -27,6 +27,7 @@ Public API:
 from __future__ import annotations
 
 import dataclasses
+import functools
 import os
 import re
 import shutil
@@ -204,9 +205,44 @@ def rollback(path: str, session_id: Optional[str] = None,
         ts, src = match[-1]
     else:
         ts, src = snaps[-1]
+    # Snapshot the CURRENT live bytes first so the rollback itself is
+    # undoable (previously the live content was overwritten with no copy
+    # anywhere — a rollback could not itself be rolled back).
+    if p.is_file():
+        snapshot_file(str(p), session_id)
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, p)
+        data = src.read_bytes()
+        # Atomic restore: temp file in the same dir + os.replace, so a
+        # crash mid-copy cannot truncate the live file (shutil.copyfile
+        # truncated in place). Preserve mode bits of the live file (or
+        # fall back to the snapshot's).
+        import stat as _stat
+        import tempfile
+        try:
+            mode = _stat.S_IMODE(p.stat().st_mode)
+        except OSError:
+            try:
+                mode = _stat.S_IMODE(src.stat().st_mode)
+            except OSError:
+                mode = None
+        fd, tmp = tempfile.mkstemp(dir=str(p.parent),
+                                   prefix=f".{p.name}.rollback-",
+                                   suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if mode is not None:
+                os.chmod(tmp, mode)
+            os.replace(tmp, p)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
     except OSError as e:
         return f"ERROR: restore failed: {e}"
     return f"rolled back {p} to {ts}"
@@ -229,6 +265,12 @@ def _wrap_edit_tool(tool: Any, session_id: Optional[str]) -> Any:
         return tool
     orig: Callable[..., str] = tool.handler
 
+    # functools.wraps: inspect.signature(handler) follows __wrapped__ and
+    # reports the ORIGINAL handler's signature. Without it the wrapper
+    # looks like (*args, **kwargs) to callers that probe parameters (the
+    # subagent dispatcher injected should_cancel= into writers through
+    # this wrapper and every write failed with TypeError).
+    @functools.wraps(orig)
     def handler(*args: Any, **kwargs: Any) -> str:
         path = args[0] if args else None
         if not isinstance(path, str):
@@ -240,9 +282,6 @@ def _wrap_edit_tool(tool: Any, session_id: Optional[str]) -> Any:
         if isinstance(path, str) and path:
             snapshot_file(path, session_id)
         return orig(*args, **kwargs)
-
-    # Preserve the dataclass repr/name for debugging.
-    handler.__name__ = getattr(orig, "__name__", "handler")  # type: ignore[attr-defined]
     new_tool = dataclasses.replace(tool, handler=handler)
     object.__setattr__(new_tool, _WRAPPED_ATTR, True)
     return new_tool
@@ -362,22 +401,28 @@ if __name__ == "__main__":
         check("snapshot bytes equal content A",
               Path(snaps[0][1]).read_bytes() == CONTENT_A.encode("utf-8"))
 
-        # 2. EditRollback restores byte-identical content A
+        # 2. EditRollback restores byte-identical content A — and first
+        # snapshots the CURRENT content (B) so the rollback is undoable.
         out = a.tools["EditRollback"].handler(f)
         check("rollback message format",
               out.startswith("rolled back ") and " to " in out, out)
         check("file byte-identical to A after rollback",
               Path(f).read_bytes() == CONTENT_A.encode("utf-8"))
+        snaps = list_snapshots(f, "selftest-session")
+        check("rollback pre-snapshots current content (undoable)",
+              len(snaps) == 2
+              and Path(snaps[0][1]).read_bytes()
+              == CONTENT_B.encode("utf-8"), snaps)
 
         # 3. edit_file wrapper snapshots too
         a.tools["edit_file"].handler(f, "line two", "LINE TWO")
         check("edit_file applied",
               "LINE TWO" in Path(f).read_text(encoding="utf-8"))
         check("edit_file also snapshotted",
-              len(list_snapshots(f, "selftest-session")) == 2)
+              len(list_snapshots(f, "selftest-session")) == 3)
 
-        # 4. rollback with explicit timestamp
-        ts = list_snapshots(f, "selftest-session")[1][0]
+        # 4. rollback with explicit timestamp (oldest = original A)
+        ts = list_snapshots(f, "selftest-session")[-1][0]
         out = a.tools["EditRollback"].handler(f, ts)
         check("explicit-timestamp rollback",
               out == f"rolled back {Path(f).resolve()} to {ts}", out)

@@ -104,7 +104,10 @@ CREATE TABLE IF NOT EXISTS jobs (
 _LOCK = threading.RLock()          # guards live registry + start/cancel
 _DB_LOCK = threading.Lock()        # serializes sqlite writes
 _LIVE: dict[str, dict[str, Any]] = {}  # job_id -> {proc, cancelled, log_lock}
-_RECOVERED = False
+# Store dirs (resolved) already recovered in this process. Keyed by dir:
+# a single process-wide flag meant a SECOND store dir (set_store_dir
+# switch) never got recovery — its pending jobs stranded forever.
+_RECOVERED_DIRS: set[str] = set()
 
 
 # ---------------------------------------------------------------------------
@@ -198,8 +201,14 @@ def _pump(job_id: str, proc: subprocess.Popen, entry: dict) -> None:
 
 
 def _drain(pipe, fh, lock: threading.Lock) -> None:
+    # Bounded reads: readline(8192) returns partial lines, so a 5MB
+    # no-newline stream (or \r progress output) reaches the log
+    # incrementally instead of accumulating invisibly in the reader.
     try:
-        for line in iter(pipe.readline, ""):
+        while True:
+            line = pipe.readline(8192)
+            if not line:
+                break
             with lock:
                 fh.write(line)
                 fh.flush()
@@ -253,8 +262,8 @@ def _owned_group(pid: Any, command: str = "") -> bool:
         pid = int(pid)
         if pid <= 1 or os.getpgid(pid) != pid or pid == os.getpgrp():
             return False
-    except (TypeError, ValueError, ProcessLookupError, PermissionError,
-            OSError):
+    except (TypeError, ValueError, OverflowError, ProcessLookupError,
+            PermissionError, OSError):
         return False
     proc_cmd = Path(f"/proc/{pid}/cmdline")
     if command and proc_cmd.parent.exists():
@@ -267,10 +276,35 @@ def _owned_group(pid: Any, command: str = "") -> bool:
 
 
 def _escalate(job_id: str, proc: subprocess.Popen) -> None:
-    """SIGKILL after the grace period if the process ignored SIGTERM."""
+    """SIGKILL after the grace period if anything in the group ignored
+    SIGTERM — including when the LEADER died but a TERM-ignoring
+    grandchild lives on (the old code only checked the leader)."""
     time.sleep(KILL_GRACE_SECONDS)
     if proc.poll() is None:
         _kill_group(proc.pid, ESCALATE_SIGNAL)
+        return
+    if os.name != "posix":
+        return
+    # Leader is dead; its pgid equals its (start_new_session) pid. Probe
+    # the group: only SIGKILL if members still exist, and never our own.
+    try:
+        pgid = os.getpgid(proc.pid)
+    except Exception:
+        pgid = proc.pid
+    if pgid <= 1 or pgid == os.getpgrp():
+        return
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return  # group is gone — nothing survived
+    except PermissionError:
+        pass  # group exists but owned by another user — still signal it
+    except OSError:
+        return
+    try:
+        os.killpg(pgid, ESCALATE_SIGNAL)
+    except OSError:
+        pass
     # The watcher records the final state once the process actually dies.
 
 
@@ -329,11 +363,27 @@ def start_job(command: str) -> str:
     except OSError as e:
         with _LOCK:
             _LIVE.pop(job_id, None)
-        _update(job_id, status=STATUS_FAILED, finished_at=time.time(),
-                note=f"failed to start process: {e}")
+        if entry.get("cancelled"):
+            _update(job_id, status=STATUS_CANCELLED,
+                    finished_at=time.time(), note="cancelled")
+        else:
+            _update(job_id, status=STATUS_FAILED, finished_at=time.time(),
+                    note=f"failed to start process: {e}")
         return job_id
 
     entry["proc"] = proc
+    with _LOCK:
+        spawn_cancelled = bool(entry.get("cancelled"))
+    if spawn_cancelled:
+        # Cancelled DURING the spawn window (cancel_job saw proc=None and
+        # flagged the entry; the DB cancellation it also wrote would
+        # otherwise be overwritten back to RUNNING here).
+        _kill_group(proc.pid, ESCALATE_SIGNAL)
+        with _LOCK:
+            _LIVE.pop(job_id, None)
+        _update(job_id, status=STATUS_CANCELLED, finished_at=time.time(),
+                note="cancelled")
+        return job_id
     _update(job_id, status=STATUS_RUNNING, pid=proc.pid, started_at=time.time())
     threading.Thread(target=_pump, args=(job_id, proc, entry), daemon=True,
                      name=f"jobs-pump-{job_id}").start()
@@ -407,7 +457,14 @@ def cancel_job(job_id: str) -> bool:
         return False
     with _LOCK:
         entry = _LIVE.get(job_id)
-    if entry is None or entry.get("proc") is None:
+    if entry is not None and entry.get("proc") is None:
+        # Spawn window: the starter thread is inside Popen right now and
+        # will settle the row itself when it sees this flag — marking
+        # cancelled in the DB here would be overwritten by its RUNNING.
+        with _LOCK:
+            entry["cancelled"] = True
+        return True
+    if entry is None:
         # Not tracked by this process. Best effort on the stored pid, then
         # mark cancelled if the row still says running/pending.
         if row["status"] in (STATUS_RUNNING, STATUS_PENDING):
@@ -432,33 +489,56 @@ def cancel_job(job_id: str) -> bool:
 
 
 def _recover() -> None:
-    """Daemon startup recovery.
+    """Daemon startup recovery (synchronous, once per store dir).
 
     Jobs left ``running`` by a dead process are marked ``failed`` with note
-    "process died"; jobs left ``pending`` are started for real.
+    "process died" — EXCEPT jobs still live in this process (_LIVE) or
+    still owned by a live group leader in another agent process sharing
+    this DB; jobs left ``pending`` are claimed atomically (CAS) and
+    started for real.
     """
-    global _RECOVERED
+    try:
+        dir_key = str(_store_dir().resolve())
+    except Exception:
+        dir_key = str(_store_dir())
     with _LOCK:
-        if _RECOVERED:
+        if dir_key in _RECOVERED_DIRS:
             return
         # Claim the one-shot before releasing: concurrent register() calls
         # race here otherwise and respawn every pending job twice.
-        _RECOVERED = True
+        _RECOVERED_DIRS.add(dir_key)
     with _DB_LOCK:
         conn = _connect()
         try:
             running = conn.execute(
-                "SELECT id FROM jobs WHERE status = ?",
+                "SELECT id, pid, command FROM jobs WHERE status = ?",
                 (STATUS_RUNNING,)).fetchall()
             pending = conn.execute(
                 "SELECT id, command FROM jobs WHERE status = ?",
                 (STATUS_PENDING,)).fetchall()
             now = time.time()
-            for (jid,) in running:
+            for jid, pid, command in running:
+                with _LOCK:
+                    is_live = jid in _LIVE
+                if is_live:
+                    continue  # started after register, still running here
+                if pid and _owned_group(pid, command or ""):
+                    continue  # another live agent process owns this job
                 conn.execute(
                     "UPDATE jobs SET status = ?, finished_at = ?,"
                     " note = ? WHERE id = ?",
                     (STATUS_FAILED, now, "process died", jid))
+            # Claim pending rows atomically so two recoverers (two agent
+            # processes on one DB) cannot both respawn the same job.
+            claimed_pending = []
+            for jid, command in pending:
+                cur = conn.execute(
+                    "UPDATE jobs SET status = ? WHERE id = ?"
+                    " AND status = ?",
+                    (STATUS_RUNNING, jid, STATUS_PENDING))
+                if cur.rowcount == 1:
+                    claimed_pending.append((jid, command))
+            pending = claimed_pending
             # bound history: rows + log files used to accumulate forever
             old_rows = conn.execute(
                 "SELECT id, log_path FROM jobs WHERE status IN (?, ?, ?)"
@@ -498,13 +578,33 @@ def _respawn(job_id: str, command: str) -> None:
                              "log_path": Path(_get_row(job_id)["log_path"])}
     with _LOCK:
         _LIVE[job_id] = entry
-    proc = subprocess.Popen(
-        argv + [command],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding="utf-8", errors="replace",
-        start_new_session=True,
-    )
+    try:
+        proc = subprocess.Popen(
+            argv + [command],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace",
+            start_new_session=True,
+        )
+    except OSError:
+        # Spawn failure used to leave a stale _LIVE entry (proc=None)
+        # registered forever — cancel/status then saw a phantom job.
+        with _LOCK:
+            _LIVE.pop(job_id, None)
+        if entry.get("cancelled"):
+            _update(job_id, status=STATUS_CANCELLED,
+                    finished_at=time.time(), note="cancelled")
+            return
+        raise
     entry["proc"] = proc
+    with _LOCK:
+        spawn_cancelled = bool(entry.get("cancelled"))
+    if spawn_cancelled:
+        _kill_group(proc.pid, ESCALATE_SIGNAL)
+        with _LOCK:
+            _LIVE.pop(job_id, None)
+        _update(job_id, status=STATUS_CANCELLED, finished_at=time.time(),
+                note="cancelled")
+        return
     _update(job_id, status=STATUS_RUNNING, pid=proc.pid,
             started_at=time.time())
     threading.Thread(target=_pump, args=(job_id, proc, entry), daemon=True,
@@ -566,10 +666,21 @@ def _handle_job_cancel(**kwargs: Any) -> str:
 
 def register(agent: Any) -> None:
     """Wire JobStart / JobStatus / JobLogs / JobCancel into an agent and
-    launch the recovery daemon (once per process)."""
-    global _RECOVERED
-    threading.Thread(target=_recover, daemon=True,
-                     name="jobs-recovery-daemon").start()
+    run startup recovery (once per store dir, synchronously — recovery
+    only does DB bookkeeping + spawns, and running it inline closes the
+    race where a job started immediately after register() was marked
+    "process died" by the still-running recovery thread)."""
+    try:
+        _recover()
+    except Exception:
+        # Recovery is best-effort (a corrupt/locked DB must not brick
+        # agent registration); release the claim so a later register()
+        # can retry instead of the dir being marked recovered forever.
+        try:
+            with _LOCK:
+                _RECOVERED_DIRS.discard(str(_store_dir().resolve()))
+        except Exception:
+            pass
     agent.tools["JobStart"] = Tool(
         name="JobStart",
         description=(
@@ -735,8 +846,7 @@ def _selftest() -> int:
                 conn.commit()
             finally:
                 conn.close()
-        global _RECOVERED
-        _RECOVERED = False  # allow the daemon body to run again in-test
+        _RECOVERED_DIRS.clear()  # allow the recovery body to run again in-test
         _recover()
         stranded = status("deadbeef1234")
         check("stranded running -> failed",

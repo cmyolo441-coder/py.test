@@ -67,12 +67,21 @@ MAX_MANUAL_CHECKPOINTS = 20
 RISK_SAFE = "safe"
 
 
+def _safe_dir_name(session_id) -> str:
+    raw = str(session_id or "default")
+    safe = "".join(c if (c.isalnum() or c in "-_") else "_"
+                   for c in raw)[:64]
+    return safe or "default"
+
+
 def _checkpoints_dir(session_id: str) -> Path:
     # Use config.APP_DIR (which already handles read-only-home tmp
     # fallback) instead of re-deriving ~/.fullagent — a divergent base
-    # could raise here and crash startup via register().
+    # could raise here and crash startup via register(). The session id
+    # is sanitized: a crafted id ("../../x" from a hand-edited session
+    # file) must never escape the checkpoints tree.
     from .config import APP_DIR
-    d = APP_DIR / "checkpoints" / str(session_id)
+    d = APP_DIR / "checkpoints" / _safe_dir_name(session_id)
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -102,6 +111,34 @@ class CheckpointManager:
         # the memo is rebuilt from the CURRENT history on every create, so
         # it never holds more than the history already does.
         self._frozen: dict[int, tuple] = {}
+        self._load_persisted_meta()
+
+    def _load_persisted_meta(self) -> None:
+        """Reload metadata persisted by earlier processes so the picker
+        is not empty after a restart (snapshot CONTENTS stay in-memory
+        only — restore() says so). Ordered lists rebuild from meta."""
+        try:
+            files = sorted(self.dir.glob("*.json"))
+        except OSError:
+            return
+        metas = []
+        for fp in files:
+            try:
+                meta = json.loads(fp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(meta, dict) or not meta.get("id"):
+                continue
+            metas.append(meta)
+        metas.sort(key=lambda m: float(m.get("time", 0) or 0)
+                   if isinstance(m.get("time", 0), (int, float)) else 0.0)
+        for meta in metas:
+            cid = str(meta["id"])
+            self._meta[cid] = meta
+            if meta.get("auto"):
+                self._auto_ids.append(cid)
+            else:
+                self._manual_ids.append(cid)
 
     # ------------------------------------------------------------------ files
 
@@ -134,10 +171,27 @@ class CheckpointManager:
     def create(self, agent, label: str, auto: bool = False) -> str:
         """Snapshot agent.messages + tracked file state. Returns checkpoint id."""
         cid = uuid.uuid4().hex[:8]
+        _tries = 0
+        while cid in self._snapshots or cid in self._meta:
+            _tries += 1
+            if _tries > 16:
+                break
+            cid = uuid.uuid4().hex[:8]
         messages = getattr(agent, "messages", []) or []
+        # Capture file state AT CREATE TIME for tracked paths: sharing the
+        # first-noted _before dict meant every checkpoint restored the
+        # PRE-SESSION bytes (cp2 taken at v2 restored v1). Fall back to
+        # the noted before-content when the live file can't be read.
+        files_now: dict[str, bytes | None] = {}
+        for _path in list(self._before.keys()):
+            try:
+                _p = Path(_path)
+                files_now[_path] = _p.read_bytes() if _p.is_file() else None
+            except OSError:
+                files_now[_path] = self._before.get(_path)
         snapshot = {
             "messages": self._freeze_messages(messages),
-            "files": dict(self._before),  # before-contents, immutable from here
+            "files": files_now,
         }
         ts = time.time()
         meta = {
@@ -147,7 +201,7 @@ class CheckpointManager:
             "time_str": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)),
             "msg_count": len(messages),
             "auto": auto,
-            "files": sorted(self._before.keys()),
+            "files": sorted(files_now.keys()),
         }
         self._snapshots[cid] = snapshot
         self._meta[cid] = meta
@@ -174,14 +228,23 @@ class CheckpointManager:
         is unchanged since the previous snapshot reuses its frozen copy;
         only new or edited messages are deep-copied. Frozen copies are
         never mutated (restore() deep-copies them back out)."""
-        try:
-            from .client import _message_fingerprint
-        except Exception:  # noqa: BLE001 — fall back to a plain deepcopy
-            return copy.deepcopy(messages)
+        # STRONG fingerprint (full-content hash): the client's cheap
+        # (len, head16, tail16) fingerprint is fine for token estimates
+        # but here it decided copy reuse — a same-length mid-string edit
+        # was invisible and restore served the STALE frozen copy.
+        import hashlib
         memo: dict[int, tuple] = {}
         out: list = []
         for m in messages:
-            fp = _message_fingerprint([m]) if isinstance(m, dict) else None
+            fp = None
+            if isinstance(m, dict):
+                try:
+                    _canon = json.dumps(m, sort_keys=True, default=str,
+                                        ensure_ascii=False)
+                    fp = hashlib.sha256(
+                        _canon.encode("utf-8", "replace")).hexdigest()
+                except (TypeError, ValueError):
+                    fp = None
             ent = self._frozen.get(id(m))
             if (fp is not None and ent is not None and ent[0] is m
                     and ent[1] == fp):
@@ -195,11 +258,25 @@ class CheckpointManager:
         return out
 
     def _persist_meta(self, meta: dict) -> None:
-        # Metadata only — file *contents* stay in memory.
+        # Metadata only — file *contents* stay in memory. Atomic write
+        # (mkstemp + replace): a truncated meta file used to vanish or
+        # corrupt the picker entry on a crash mid-write.
         try:
-            (self.dir / f"{meta['id']}.json").write_text(
-                json.dumps(meta, indent=2), encoding="utf-8"
-            )
+            import tempfile
+            fd, tmp = tempfile.mkstemp(dir=str(self.dir),
+                                       prefix=".meta-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(meta, fh, indent=2)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, self.dir / f"{meta['id']}.json")
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
         except OSError as e:  # metadata loss must never break the session
             _log.warning("checkpoint metadata persist failed: %s", e)
 
@@ -250,12 +327,40 @@ class CheckpointManager:
             try:
                 p = Path(path)
                 if before is None:
-                    # File did not exist at note time — remove what was created.
+                    # File did not exist at snapshot time — remove what
+                    # was created. unlink() on a symlink removes the
+                    # LINK (never the target) — correct here.
                     p.unlink(missing_ok=True)
                 else:
                     if p.parent != p and not p.parent.exists():
                         p.parent.mkdir(parents=True, exist_ok=True)
-                    p.write_bytes(before)
+                    # Atomic restore via temp + os.replace: write_bytes
+                    # followed a destination SYMLINK and overwrote the
+                    # victim target's contents (leaving the link in
+                    # place). os.replace replaces the link itself.
+                    import tempfile
+                    try:
+                        mode = (p.stat().st_mode & 0o777
+                                if p.is_file() and not p.is_symlink()
+                                else 0o644)
+                    except OSError:
+                        mode = 0o644
+                    fd, tmp_name = tempfile.mkstemp(
+                        dir=str(p.parent), prefix=".restore-",
+                        suffix=".tmp")
+                    try:
+                        with os.fdopen(fd, "wb") as fh:
+                            fh.write(before)
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                        os.chmod(tmp_name, mode)
+                        os.replace(tmp_name, p)
+                    except BaseException:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                        raise
                 restored.append(path)
             except OSError as e:  # per-file failure; keep going
                 errors.append(f"{path}: {e}")
@@ -277,14 +382,25 @@ class CheckpointManager:
 # ------------------------------------------------------------------ wiring API
 
 
-def register(agent) -> CheckpointManager:
-    """Attach a CheckpointManager as ``agent.checkpoints``. Idempotent."""
-    mgr = getattr(agent, "checkpoints", None)
-    if isinstance(mgr, CheckpointManager):
-        return mgr
-    mgr = CheckpointManager(session_id=getattr(agent, "session_id", None))
+def reseat_for_session(agent, session_id) -> CheckpointManager:
+    """Point ``agent.checkpoints`` at the manager for `session_id`,
+    caching one manager per session on the agent so switching back
+    restores that session's in-memory snapshots. (Previously the
+    startup manager kept writing checkpoint state into the FIRST
+    session's directory forever.)"""
+    store = agent.__dict__.setdefault("_checkpoint_managers", {})
+    key = _safe_dir_name(session_id)
+    mgr = store.get(key)
+    if mgr is None:
+        mgr = CheckpointManager(session_id=session_id)
+        store[key] = mgr
     agent.checkpoints = mgr
     return mgr
+
+
+def register(agent) -> CheckpointManager:
+    """Attach a CheckpointManager as ``agent.checkpoints``. Idempotent."""
+    return reseat_for_session(agent, getattr(agent, "session_id", None))
 
 
 def maybe_auto_checkpoint(agent, tool_name: str) -> str | None:

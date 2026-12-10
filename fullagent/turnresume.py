@@ -68,9 +68,23 @@ _ARGS_CAP = 4000          # per tool-call args JSON cap
 
 
 def turns_dir() -> Path:
-    """~/.fullagent/turns — created on demand."""
-    base = Path(os.environ["FULLAGENT_HOME"]).expanduser() if os.environ.get("FULLAGENT_HOME") else (Path.home() / ".fullagent")
-    d = base / TURNS_DIRNAME
+    """<app-dir>/turns — created on demand.
+
+    Resolved the same way fullagent.config resolves APP_DIR: an explicit
+    $FULLAGENT_HOME is re-probed for writability, and with no env override
+    the import-time APP_DIR (which already includes the writable-tmp
+    fallback) is used. The old derivation re-ran Path.home()/.fullagent
+    per call — outside any try — so in unwritable-home containers this
+    module wrote to a different (unwritable) tree than the rest of the
+    app, and Path.home() raising RuntimeError (no passwd entry) crashed
+    callers outright.
+    """
+    from . import config as _cfg
+    if os.environ.get("FULLAGENT_HOME"):
+        base = _cfg._pick_app_dir()
+    else:
+        base = _cfg.APP_DIR
+    d = Path(base) / TURNS_DIRNAME
     try:
         d.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -87,24 +101,37 @@ def atomic_write_json(path: Path, payload: dict) -> None:
     """Write JSON atomically: temp file + fsync + os.replace.
 
     A crash at ANY point leaves either the old file or the new file
-    intact — never a partial write.
+    intact — never a partial write. The temp file is mkstemp-UUID-unique
+    (the old ``.{name}.{pid}.tmp`` was shared by ALL threads in this
+    process: concurrent writes replaced/unlinked each other's temp and
+    lost writes with FileNotFoundError) and 0600 (turn state contains
+    full message/tool contents — sessions files are 0600 too).
     """
+    import tempfile
     path = Path(path)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError:
         return
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
-        with open(tmp, "w", encoding="utf-8") as fh:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    except OSError:
+        return
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, default=str)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    finally:
         try:
-            if tmp.exists():
-                tmp.unlink()
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
         except OSError:
             pass
 
@@ -121,7 +148,7 @@ def is_pid_alive(pid: Any) -> bool:
     """
     try:
         pid = int(pid)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
     if pid <= 0:
         return False
@@ -129,7 +156,7 @@ def is_pid_alive(pid: Any) -> bool:
         return True
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+    except (ProcessLookupError, OverflowError):
         return False
     except PermissionError:
         return True
@@ -294,6 +321,12 @@ class _TurnTracker:
         try:
             self.state["tool_calls_done"].append(_snapshot_tool_call(ev))
             if time.monotonic() - self._last_write < self.WRITE_INTERVAL_S:
+                # Coalesce only the expensive messages RE-SNAPSHOT: the
+                # small tool_calls_done state is flushed on EVERY call
+                # (returning early here used to leave the on-disk state
+                # at the pre-turn snapshot for the whole interval — a
+                # crash lost exactly the tool history resume needs).
+                self._write(_full=False)
                 return
             self.state["messages_so_far"] = _snapshot_messages(
                 list(getattr(self.agent, "messages", []) or []))
@@ -314,8 +347,9 @@ class _TurnTracker:
         except Exception:
             pass
 
-    def _write(self) -> None:
-        self._last_write = time.monotonic()
+    def _write(self, _full: bool = True) -> None:
+        if _full:
+            self._last_write = time.monotonic()
         try:
             atomic_write_json(turn_path(str(self.state.get("session_id"))),
                               self.state)
@@ -395,7 +429,51 @@ def resume_turn(agent: Any, session_id: str) -> str:
         except Exception:
             pass
 
+    # Repair pairing + reseat the system prompt BEFORE installing: a
+    # snapshot keeping [messages[0]] + clipped tail can start mid-pair
+    # (orphan tool results 400 every later request), and the snapshot's
+    # system prompt may be a clipped fragment. Mirrors the repair path
+    # in sessions.resume_into.
+    try:
+        from .client import dedupe_reasoning_fields
+        dedupe_reasoning_fields(restored_msgs)
+    except Exception:
+        pass
     agent.messages = restored_msgs
+    try:
+        repair = getattr(agent, "_repair_message_pairing", None)
+        if callable(repair):
+            repair("sealed — turn resume pairing repair")
+        else:
+            from .client import _repair_role_sequence, _sanitize_messages
+            _repair_role_sequence(agent.messages)
+            _sanitize_messages(agent.messages)
+    except Exception:
+        pass
+    try:
+        reseat = getattr(agent, "_reseat_system_prompt", None)
+        if callable(reseat):
+            reseat()
+    except Exception:
+        pass
+    # Adopt the resumed session identity: previously the agent kept its
+    # CURRENT session_id, so the next save wrote the foreign history
+    # into the wrong session file.
+    agent.session_id = session_id
+    try:
+        agent.log.session = session_id
+    except Exception:
+        pass
+    try:
+        from . import costtrack as _costtrack
+        _costtrack.reseat_for_session(agent, session_id)
+    except Exception:
+        pass
+    try:
+        from . import checkpoints as _checkpoints
+        _checkpoints.reseat_for_session(agent, session_id)
+    except Exception:
+        pass
     agent.incomplete_turns = [t for t in (agent.incomplete_turns or [])
                               if t.get("session_id") != session_id]
     mark_status(session_id, STATUS_RESUMED)

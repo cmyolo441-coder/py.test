@@ -25,6 +25,7 @@ Design notes:
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Callable
 
@@ -38,34 +39,44 @@ class StallWatcher:
     def __init__(self,
                  threshold: float = DEFAULT_STALL_THRESHOLD,
                  clock: Callable[[], float] | None = None) -> None:
-        if threshold <= 0:
+        # NaN/inf bypassed `<= 0` and made every comparison False — the
+        # watcher then silently never warned. Require finite positive.
+        import math
+        try:
+            threshold = float(threshold)
+        except (TypeError, ValueError):
+            raise ValueError("threshold must be a positive number")
+        if not math.isfinite(threshold) or threshold <= 0:
             raise ValueError("threshold must be positive")
         self.threshold = threshold
         self._clock = clock or time.monotonic
         self._last_token = self._clock()
         self._warned = False
+        self._lock = threading.Lock()
 
     def token_received(self) -> None:
         """A visible token (content chunk / tool-call activity) arrived:
         reset the stall timer. Also re-arms the warning so a later stall
         episode warns again."""
-        self._last_token = self._clock()
-        self._warned = False
+        with self._lock:
+            self._last_token = self._clock()
+            self._warned = False
 
     def check(self) -> str | None:
         """Return the stall warning if no tokens arrived for >= threshold
         seconds, else None. Fires at most once per stall episode — the
         caller must keep calling check() (e.g. each SSE loop iteration);
         a None return means "all quiet, keep going"."""
-        if self._warned:
+        with self._lock:
+            if self._warned:
+                return None
+            if self._clock() - self._last_token >= self.threshold:
+                self._warned = True
+                return (
+                    "Model is taking unusually long "
+                    f"(no output for {self.threshold:g}s). Press Ctrl+C (or Esc twice) to cancel."
+                )
             return None
-        if self._clock() - self._last_token >= self.threshold:
-            self._warned = True
-            return (
-                "Model is taking unusually long "
-                f"(no output for {self.threshold:g}s). Press Ctrl+C (or Esc twice) to cancel."
-            )
-        return None
 
 
 if __name__ == "__main__":

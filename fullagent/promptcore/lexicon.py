@@ -47,7 +47,9 @@ _SCOPE_ID = re.compile(_rx(
     r"|[@b]act as[@b]|[@b]persona[@b]"), re.I)
 _EXAMPLEISH = re.compile(_rx(r"^[@s]*(e[.]g[.]|example|for instance|such as)[@b]"), re.I)
 _LEAD_MARK = re.compile(_rx(r"^[@s]{0,3}(?:[-*+•]|[@d]{1,3}[.)])[@s]+"))
-_IMPERATIVE = re.compile(r"^[A-Z][a-z]+" + BS + "b")
+# Unicode-aware imperative start (was ^[A-Z][a-z]+ — every non-Latin
+# imperative, incl. most non-English ones, silently graded INFO/dropped).
+_IMPERATIVE = re.compile(r"^[^\W\d_][\w]+(?:\s|$)", re.UNICODE)
 
 
 @dataclass(frozen=True)
@@ -108,17 +110,27 @@ def parse_directives(atlas: Atlas, max_directives: int = 400) -> List[Directive]
         g = grade(t)
         if g == INFO:
             continue
-        if len(t) > 220:
-            cut = t.find(". ")
-            t = t[:cut + 1] if 0 < cut <= 220 else t[:220].rstrip()
+        if len(t) > 440:
+            # Sentence-boundary truncation with more headroom: at 220 a
+            # prohibition/condition past the cut never reached the
+            # digest/echo layers at all.
+            cut = t.rfind(". ", 0, 441)
+            t = t[:cut + 1] if cut > 200 else t[:440].rstrip()
         k = t.lower()
         if k in seen:
             continue
         seen.add(k)
         out.append(Directive(line.n, t, line.section, line.depth,
                              g, bool(_NEG.search(t)), scope_of(t)))
-        if len(out) >= max_directives:
-            break
+    if len(out) > max_directives:
+        # Cap by SALIENCE, not position: the positional cap made every
+        # directive after #400 invisible to selection however strong.
+        try:
+            from .salience import ranked
+            _top = {id(d) for d, _s in ranked(out)[:max_directives]}
+            out = [d for d in out if id(d) in _top]
+        except Exception:
+            out = out[:max_directives]
     return out
 
 

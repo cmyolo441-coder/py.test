@@ -272,8 +272,21 @@ class CoherenceComposer:
 
     @staticmethod
     def manifest(sections: dict[str, str]) -> list[str]:
-        """Which sections carried content — recorded in the lineage."""
-        return [k for k in _SECTION_ORDER if (sections.get(k) or "").strip()]
+        """Which sections were actually COMPOSED — recorded in the lineage.
+
+        compose() dedupes identical section bodies (only the first is
+        emitted), so manifest must apply the same dedupe: reporting both
+        sections as composed when one body was dropped misstates lineage.
+        """
+        seen: set[str] = set()
+        out: list[str] = []
+        for k in _SECTION_ORDER:
+            body = (sections.get(k) or "").strip()
+            if not body or body in seen:
+                continue
+            seen.add(body)
+            out.append(k)
+        return out
 
 
 # ---------------------------------------------------------------------------

@@ -59,6 +59,7 @@ def _prompt_text(msg: Any) -> str | None:
     except AttributeError:
         return None
     if isinstance(content, list):
+        had_blocks = bool(content)
         parts = []
         for block in content:
             if isinstance(block, dict) and isinstance(block.get("text"), str):
@@ -66,6 +67,11 @@ def _prompt_text(msg: Any) -> str | None:
             elif isinstance(block, str):
                 parts.append(block)
         content = "\n".join(p for p in parts if p)
+        if not content.strip() and had_blocks:
+            # Image-only (multimodal) prompt: it IS the user's prompt —
+            # returning None made /retry skip it and truncate history to
+            # an EARLIER text prompt, discarding the image turn entirely.
+            return "[multimodal prompt]"
     if not isinstance(content, str) or not content.strip():
         return None
     if content.lstrip().startswith(_HARNESS_PREFIXES):

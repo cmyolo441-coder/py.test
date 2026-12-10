@@ -87,6 +87,7 @@ def has_activity(agent=None) -> bool:
 # pushed the prompt off a small terminal. Running jobs are always shown;
 # finished ones are capped to the newest few.
 MAX_FINISHED_ROWS = 4
+MAX_RUNNING_ROWS = 8
 
 
 class BackgroundPanel:
@@ -98,14 +99,30 @@ class BackgroundPanel:
         rows = _bg_shell_rows(time.time())
         running = [row for is_running, row in rows if is_running]
         finished = [row for is_running, row in rows if not is_running]
+        # Bound the pinned panel (rebuilt every frame): cap running rows
+        # too (200 trackers → 200 unclipped lines) and truncate every
+        # line to the terminal width.
+        try:
+            import shutil as _shutil
+            _maxw = max(20, _shutil.get_terminal_size((100, 24)).columns)
+        except Exception:
+            _maxw = 100
+
+        def _fit(s: str) -> str:
+            return s if len(s) <= _maxw else s[:max(1, _maxw - 1)] + "…"
+
         out = [" BACKGROUND TASKS"]
         if not rows:
             out.append("  (none)")
         else:
-            out.extend(f"  {row}" for row in running)
+            shown_run = running[:MAX_RUNNING_ROWS]
+            out.extend(_fit(f"  {row}") for row in shown_run)
+            if len(running) > len(shown_run):
+                out.append(f"  … +{len(running) - len(shown_run)} "
+                           "more running job(s)")
             # rows are oldest-first: keep the newest finished jobs
             shown = finished[-MAX_FINISHED_ROWS:] if MAX_FINISHED_ROWS else []
-            out.extend(f"  {row}" for row in shown)
+            out.extend(_fit(f"  {row}") for row in shown)
             hidden = len(finished) - len(shown)
             if hidden > 0:
                 out.append(f"  … +{hidden} older finished job(s)")

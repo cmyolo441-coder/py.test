@@ -89,7 +89,20 @@ class Nexus:
         # filter tested ABSOLUTE parts — a repo living under ~/build or
         # ~/dist indexed nothing at all.
         files: list[Path] = []
-        for dirpath, dirnames, filenames in os.walk(root):
+        # Follow symlinked dirs (a symlinked package previously
+        # contributed ZERO symbols) with an inode-visited cycle guard.
+        _visited: set[tuple[int, int]] = set()
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+            try:
+                _st = os.stat(dirpath)
+                _key = (_st.st_dev, _st.st_ino)
+            except OSError:
+                _key = None
+            if _key is not None:
+                if _key in _visited:
+                    dirnames[:] = []
+                    continue
+                _visited.add(_key)
             dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
             for fn in sorted(filenames):
                 if fn.endswith(".py"):

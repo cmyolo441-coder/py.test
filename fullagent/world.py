@@ -241,26 +241,28 @@ class WorldModel:
         probability × hop decay."""
         path = str(path)
         adj = self._adjacency()
-        frontier: deque[tuple[str, int]] = deque([(path, 0)])
-        seen: set[str] = {path}
+        # Accumulate risk along the ROUTE (product of edge risks × hop
+        # decay): the old math used only the LAST edge's risk — an
+        # intermediate edge.risk=0.01 still yielded p≈1 downstream.
+        frontier: deque[tuple[str, int, float]] = deque([(path, 0, 1.0)])
+        best_acc: dict[str, float] = {path: 1.0}
         ranked: dict[str, tuple[float, str]] = {}
         while frontier:
-            cur, hops = frontier.popleft()
+            cur, hops, acc = frontier.popleft()
             if hops >= _MAX_HOPS:
                 continue
+            if acc < best_acc.get(cur, 0.0):
+                continue  # superseded by a better route to cur
             for dst, edge in adj.get(cur, ()):
                 if dst == path:
                     continue  # a cycle back to the touched file itself
-                p = edge.risk * (_DECAY ** hops)
+                cand = acc * edge.risk * (_DECAY ** hops)
                 via = "direct" if hops == 0 else f"{hops + 1} hops"
-                if dst not in ranked or p > ranked[dst][0]:
-                    ranked[dst] = (p, via)
-                if dst not in seen:
-                    seen.add(dst)
-                    frontier.append((dst, hops + 1))
-                else:
-                    # allow a better alternate route to be explored once
-                    pass
+                if dst not in ranked or cand > ranked[dst][0]:
+                    ranked[dst] = (cand, via)
+                if cand > best_acc.get(dst, 0.0):
+                    best_acc[dst] = cand
+                    frontier.append((dst, hops + 1, cand))
         ranked_list = [{"path": k, "probability": round(v[0], 3),
                         "via": v[1]}
                        for k, v in ranked.items()]

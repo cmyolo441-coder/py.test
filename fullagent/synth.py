@@ -151,6 +151,38 @@ class ProgramSynthesizer:
         args = [a.arg for a in fn.args.args]
         if not args:
             return "", "function must take at least one argument"
+        # Decorators, defaults and annotations are EVALUATED at def time
+        # (inside exec) — outside the per-example timeout. A default like
+        # `x=[i for i in range(10**9)]` hung synthesize() forever in exec.
+        # Require all of them to be plain constants (or absent).
+        def _is_const(node) -> bool:
+            if isinstance(node, ast.Constant):
+                return True
+            return (isinstance(node, ast.UnaryOp)
+                    and isinstance(node.op, (ast.USub, ast.UAdd))
+                    and _is_const(node.operand))
+
+        if fn.decorator_list:
+            return "", "decorators are not allowed in synthesized tools"
+        _defaults = list(fn.args.defaults) + [
+            d for d in fn.args.kw_defaults if d is not None]
+        if any(not _is_const(d) for d in _defaults):
+            return "", ("non-constant default values are not allowed "
+                        "(they evaluate at definition time, outside "
+                        "the example timeout)")
+        _annots = [a.annotation for a in fn.args.args
+                   if a.annotation is not None] + [
+            a.annotation for a in (fn.args.kwonlyargs or [])
+            if a.annotation is not None]
+        if fn.args.vararg is not None and fn.args.vararg.annotation is not None:
+            _annots.append(fn.args.vararg.annotation)
+        if fn.args.kwarg is not None and fn.args.kwarg.annotation is not None:
+            _annots.append(fn.args.kwarg.annotation)
+        if fn.returns is not None:
+            _annots.append(fn.returns)
+        if any(not _is_const(a) for a in _annots):
+            return "", ("non-constant annotations are not allowed "
+                        "(they evaluate at definition time)")
         return fn.name, ""
 
     # -- test gate ---------------------------------------------------------------
@@ -177,6 +209,10 @@ class ProgramSynthesizer:
                                                     _CALL_TIMEOUT_S)
             if not ok:
                 failures.append(f"example {i}: {note}")
+                if "timed out" in note:
+                    # Abort after the first hang: every further example
+                    # risks leaking another permanent spinning thread.
+                    break
                 continue
             if got == want:
                 passed += 1
@@ -191,9 +227,12 @@ class ProgramSynthesizer:
         out: dict = {}
 
         def runner():
+            # BaseException: a generated `raise SystemExit` in the worker
+            # otherwise just ends the thread with out empty -> (True,
+            # None) -> an example with want=None FALSE-PASSES.
             try:
                 out["got"] = fn(**kwargs)
-            except Exception as e:  # noqa: BLE001 — data, not a crash
+            except BaseException as e:  # noqa: BLE001 — data, not a crash
                 out["err"] = f"{type(e).__name__}: {e}"
 
         t = threading.Thread(target=runner, daemon=True,
@@ -247,10 +286,28 @@ class ProgramSynthesizer:
             return SynthResult(False, spec.name, problem)
 
         namespace: dict = {"__builtins__": _SAFE_BUILTINS}
-        try:
-            exec(compile(source, f"<synth:{spec.name}>", "exec"),
-                 namespace)                       # validated source only
-        except Exception as e:
+        # exec under a thread timeout too: even with constant-only
+        # defaults/decorators rejected above, never run definition-time
+        # code unbounded in the calling thread.
+        _exec_box: dict = {}
+
+        def _do_exec() -> None:
+            try:
+                exec(compile(source, f"<synth:{spec.name}>", "exec"),
+                     namespace)                       # validated source only
+            except BaseException as e:  # noqa: BLE001 — reported below
+                _exec_box["e"] = e
+
+        _et = threading.Thread(target=_do_exec, daemon=True,
+                               name="synth:exec")
+        _et.start()
+        _et.join(_CALL_TIMEOUT_S)
+        if _et.is_alive():
+            return SynthResult(False, spec.name,
+                               "definition timed out — generated code "
+                               "does not terminate at definition time")
+        if "e" in _exec_box:
+            e = _exec_box["e"]
             return SynthResult(False, spec.name,
                                f"definition failed: {type(e).__name__}: "
                                f"{e}")

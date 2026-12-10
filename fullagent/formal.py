@@ -37,6 +37,33 @@ _log = get_logger("formal")
 _MAX_TRACES = 64          # plan- enumeration ceiling (combinatorics guard)
 
 
+def _perm_at(index: int, n: int) -> tuple:
+    """The `index`-th permutation of range(n) in lexicographic order,
+    via the factorial number system — O(n^2), no enumeration of the
+    skipped prefix. Lets capped sampling SPREAD evenly across the whole
+    permutation space instead of taking only the lexicographic head
+    (which silently dropped almost every trace for wide waves)."""
+    import math
+    items = list(range(n))
+    out = []
+    idx = index
+    for k in range(n, 0, -1):
+        f = math.factorial(k - 1)
+        j = idx // f
+        idx -= j * f
+        out.append(items.pop(j))
+    return tuple(out)
+
+
+def _evenly_spaced_indices(total: int, cap: int) -> list[int]:
+    """`cap` indices evenly spread over range(total) (deterministic)."""
+    if total <= cap:
+        return list(range(total))
+    if cap <= 1:
+        return [0]
+    return sorted({i * (total - 1) // (cap - 1) for i in range(cap)})
+
+
 # ---------------------------------------------------------------------------
 # Properties — pure functions over a trace of predicate-sets
 # ---------------------------------------------------------------------------
@@ -230,9 +257,13 @@ def plan_traces(waves: list[list[dict]]) -> list[list[set[str]]]:
             wave = [] if wave is None else [wave]
         seqs = [_item_predicates(item) for item in wave]
         variants: list[list[set[str]]] = []
-        # every item order the wave permits — this is what the
-        # (previously unused) permutations import was for
-        for perm in islice(permutations(range(len(seqs))), _MAX_TRACES):
+        # Every item order the wave permits, sampled EVENLY across the
+        # whole permutation space when capped (the lexicographic head
+        # systematically excluded most orderings).
+        import math as _math
+        _total = _math.factorial(len(seqs))
+        for _pi in _evenly_spaced_indices(_total, _MAX_TRACES):
+            perm = _perm_at(_pi, len(seqs))
             trace: list[set[str]] = []
             for i in perm:
                 trace.extend(seqs[i])
@@ -251,7 +282,8 @@ def plan_traces(waves: list[list[dict]]) -> list[list[set[str]]]:
     for variants in per_wave:
         traces = [t + v for t in traces for v in variants]
         if len(traces) > _MAX_TRACES:
-            traces = traces[:_MAX_TRACES]
+            _picks = _evenly_spaced_indices(len(traces), _MAX_TRACES)
+            traces = [traces[i] for i in _picks]
     return traces
 
 
@@ -264,10 +296,11 @@ class VerificationResult:
     ok: bool
     checked: int = 0                       # traces examined
     violations: list[dict] = field(default_factory=list)
+    capped: bool = False                   # trace space exceeded the cap
 
     def to_dict(self) -> dict:
         return {"ok": self.ok, "checked": self.checked,
-                "violations": self.violations}
+                "violations": self.violations, "capped": self.capped}
 
 
 class ModelChecker:
@@ -294,16 +327,27 @@ class ModelChecker:
         return result
 
     def verify_plan(self, waves: list[list[dict]]) -> VerificationResult:
-        """Every execution the plan permits must satisfy every property
-        — a single counterexample rejects the plan."""
+        """Every sampled execution the plan permits must satisfy every
+        property — a single counterexample rejects the plan. When the
+        trace space exceeds the enumeration cap the sample is spread
+        evenly across the space and result.capped is True (the 'every
+        execution' claim then covers the sample, honestly reported)."""
         traces = plan_traces(waves)
+        import math as _math
+        _total = 1
+        for _w in (waves or []):
+            _n = len(_w) if isinstance(_w, (list, tuple)) else 1
+            _total *= _math.factorial(_n)
+            if _total > _MAX_TRACES:
+                break
         all_violations: list[dict] = []
         for i, tr in enumerate(traces):
             r = self.verify_trace(tr, label=f"plan-trace-{i}")
             all_violations.extend(r.violations)
         result = VerificationResult(ok=not all_violations,
                                     checked=len(traces),
-                                    violations=all_violations)
+                                    violations=all_violations,
+                                    capped=_total > len(traces))
         self.log.append("verify.plan", result.to_dict())
         return result
 

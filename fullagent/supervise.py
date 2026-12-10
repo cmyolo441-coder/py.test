@@ -288,9 +288,19 @@ def _kill_group_proc(proc: subprocess.Popen) -> None:
         pass
     try:
         proc.wait(timeout=_STOP_GRACE_SECS)
-        return
     except (subprocess.TimeoutExpired, OSError):
         pass
+    # Leader exit within grace does NOT mean the group is gone: a
+    # TERM-ignoring grandchild keeps the group alive. Probe it and
+    # SIGKILL any survivors before reporting termination.
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return  # group fully gone (leader reaped above)
+    except PermissionError:
+        pass  # group exists
+    except OSError:
+        return
     try:
         os.killpg(pgid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError, OSError):
@@ -404,13 +414,12 @@ class _Supervisor:
             except Exception:  # noqa: BLE001 — never kill the supervisor
                 pass
             tick += 1
-            if tick % 12 == 0:
-                # logs used to be trimmed only on (re)start, so a chatty
-                # long-lived server grew its log without bound
-                with self._lock:
-                    sids = list(self._procs)
-                for sid in sids:
-                    _trim_log(_log_dir() / f"{sid}.log")
+            # NOTE: no periodic log trim here — _trim_log rewrites the
+            # file while a live child appends via its inherited fd: lines
+            # written between the tail-read and the truncate were lost
+            # (and the child's offset past the truncation left holes).
+            # Trimming happens at spawn (_spawn), when the previous
+            # process is already dead.
 
     def kill_all(self) -> None:
         """atexit: take every supervised process group down with us.
@@ -441,22 +450,28 @@ class _Supervisor:
     def _poll_once(self) -> None:
         now = time.time()
         for row in _all_rows():
-            sid = row["id"]
-            if row["status"] == STATUS_RUNNING:
-                with self._lock:
-                    proc = self._procs.get(sid)
-                if proc is None:
-                    # Lost the handle but the DB says running: treat as a
-                    # crash so the policy still applies.
-                    self._on_exit(row, -1, now)
-                    continue
-                rc = proc.poll()
-                if rc is not None:
-                    self._on_exit(row, rc, now)
-            elif row["status"] == STATUS_PENDING:
-                nxt = row["next_restart_at"]
-                if nxt is None or now >= nxt:
-                    self._restart(row)
+            # Per-row isolation: one corrupt row (e.g. a backoff overflow
+            # or a DB shape surprise) must not starve every later row of
+            # polling on every tick, forever.
+            try:
+                sid = row["id"]
+                if row["status"] == STATUS_RUNNING:
+                    with self._lock:
+                        proc = self._procs.get(sid)
+                    if proc is None:
+                        # Lost handle but DB says running: treat as a
+                        # crash so the policy still applies.
+                        self._on_exit(row, -1, now)
+                        continue
+                    rc = proc.poll()
+                    if rc is not None:
+                        self._on_exit(row, rc, now)
+                elif row["status"] == STATUS_PENDING:
+                    nxt = row["next_restart_at"]
+                    if nxt is None or now >= nxt:
+                        self._restart(row)
+            except Exception:  # noqa: BLE001 — isolate the bad row
+                continue
 
     # -- state transitions ----------------------------------------------
 
@@ -481,7 +496,12 @@ class _Supervisor:
                                     f"restarts")
             return
         restarts = row["restarts"] + 1
-        backoff = min(_BACKOFF_CAP, _BACKOFF_BASE * (2 ** (restarts - 1)))
+        # Clamp the exponent BEFORE exponentiating: 2**huge raises
+        # OverflowError (int too large to convert to float) after the proc
+        # handle was popped but before any DB transition — poisoning the
+        # poll loop forever. 2**60 already dwarfs the 60s cap.
+        shift = max(0, min(restarts - 1, 60))
+        backoff = min(_BACKOFF_CAP, _BACKOFF_BASE * (2 ** shift))
         _db_update_guarded(sid, STATUS_RUNNING, status=STATUS_PENDING,
                            pid=None, exit_code=rc, restarts=restarts,
                            next_restart_at=now + backoff, backoff_s=backoff)
@@ -570,6 +590,8 @@ def add(command: str, restart_policy: str = "on-failure",
                          f"got {max_restarts!r}")
     if mr < 0:
         raise ValueError("max_restarts must be >= 0")
+    if mr > 100_000:
+        raise ValueError("max_restarts must be <= 100000")
 
     ensure_started()
     sid = uuid.uuid4().hex[:12]

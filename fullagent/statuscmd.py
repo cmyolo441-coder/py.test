@@ -77,7 +77,8 @@ def _background_tasks(agent) -> int:
         return sum(1 for task in tasks
                    if isinstance(task, dict)
                    and task.get("status") not in
-                   ("done", "error", "failed", "killed", "stopped"))
+                   ("done", "error", "failed", "killed", "stopped",
+                    "completed", "cancelled", "success", "finished"))
     except Exception:
         return 0
 def _permission_mode(agent) -> str:

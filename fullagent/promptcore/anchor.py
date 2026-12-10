@@ -27,7 +27,7 @@ def build_anchor(standing: List[Directive], turn_rules: List[Directive],
     for d in ordered:
         item = "- " + d.text
         if size + len(item) + 1 > max_chars:
-            break
+            continue  # skip THIS item; shorter later rules may still fit
         parts.append(item)
         size += len(item) + 1
     return NL.join(parts) if len(parts) > 1 else ""

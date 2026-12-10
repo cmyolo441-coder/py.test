@@ -107,27 +107,48 @@ def extract_code(module_name: str, source: str) -> tuple[list[Entity],
                 relations.append(Relation(mod_id, "imports",
                                           f"module:{root}"))
 
-    # definitions + calls
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            fid = f"function:{module_name}.{node.name}"
-            entities.append(Entity(fid, "function", node.name,
-                                   {"line": node.lineno,
-                                    "module": module_name}))
-            relations.append(Relation(mod_id, "defines", fid))
-            # calls made inside this function
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.Call):
-                    name = _call_name(sub.func)
-                    if name:
-                        relations.append(Relation(fid, "calls",
-                                                  f"call:{name}"))
-        elif isinstance(node, ast.ClassDef):
-            cid = f"class:{module_name}.{node.name}"
-            entities.append(Entity(cid, "class", node.name,
-                                   {"line": node.lineno,
-                                    "module": module_name}))
-            relations.append(Relation(mod_id, "defines", cid))
+    # definitions + calls, scope-qualified: methods A.run and B.run used
+    # to COLLIDE into one entity id (function:mod.run), and ast.walk
+    # credited outer functions with their NESTED functions' calls.
+    def _own_calls(fn_node):
+        """Call names in fn's OWN body (nested def/class bodies excluded)."""
+        stack = list(ast.iter_child_nodes(fn_node))
+        while stack:
+            sub = stack.pop()
+            if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                ast.ClassDef)):
+                continue
+            if isinstance(sub, ast.Call):
+                nm = _call_name(sub.func)
+                if nm:
+                    yield nm
+            stack.extend(ast.iter_child_nodes(sub))
+
+    def _visit(node, scope: list[str]) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qual = ".".join([*scope, child.name])
+                fid = f"function:{module_name}.{qual}"
+                entities.append(Entity(fid, "function", child.name,
+                                       {"line": child.lineno,
+                                        "module": module_name}))
+                relations.append(Relation(mod_id, "defines", fid))
+                for cname in _own_calls(child):
+                    relations.append(Relation(fid, "calls",
+                                              f"call:{cname}"))
+                _visit(child, [*scope, child.name])
+            elif isinstance(child, ast.ClassDef):
+                qual = ".".join([*scope, child.name])
+                cid = f"class:{module_name}.{qual}"
+                entities.append(Entity(cid, "class", child.name,
+                                       {"line": child.lineno,
+                                        "module": module_name}))
+                relations.append(Relation(mod_id, "defines", cid))
+                _visit(child, [*scope, child.name])
+            else:
+                _visit(child, scope)
+
+    _visit(tree, [])
     return entities, relations
 
 

@@ -280,7 +280,9 @@ def welcome(
     from rich.table import Table
     from rich.text import Text
 
-    width = max(40, int(width))
+    # Actual width (floor 10): forcing >=40 on a 15-col terminal wrapped
+    # the block logo mid-glyph at startup.
+    width = max(10, int(width))
     logo_w = max(display_width(line) for line in LOGO)
 
     logo = Text()
@@ -316,7 +318,7 @@ def welcome(
     sid = sid if len(sid) <= 12 else sid[:8] + "…"
     identity.append(f"session {sid}", style=colors.get("dim", ""))
 
-    card_w = min(48, max(34, width - logo_w - 10))
+    card_w = max(10, min(48, width - 2, max(34, width - logo_w - 10)))
     inner = max(10, card_w - 4)
     tip_text = Text()
     for idx, tip in enumerate(tips, 1):
@@ -561,7 +563,7 @@ def agent_board(
     if not workers:
         return []
 
-    width = max(24, int(width))
+    width = max(10, int(width))
     total = len(workers)
     noun = "Agent" if total == 1 else "Agents"
     counts: dict[str, int] = {}

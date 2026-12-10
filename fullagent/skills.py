@@ -62,10 +62,13 @@ _FORBIDDEN_CALLS = frozenset(
 _FORBIDDEN_ATTRS = frozenset(
     "system popen exec execl execle execlp subprocess __subclasses__ "
     "__globals__ __code__ __builtins__ "
-    # filesystem mutation through allowed modules (pathlib/shutil-style):
-    # a "pure data-in/data-out" function never writes or deletes
-    "write_text write_bytes open unlink rmdir rename replace rmtree "
-    "touch mkdir symlink_to hardlink_to chmod chown".split())
+    # filesystem mutation AND reads through allowed modules
+    # (pathlib/shutil-style): a "pure data-in/data-out" function never
+    # touches the filesystem in either direction — read_text/read_bytes
+    # on a dangerous receiver read ARBITRARY local files (sentinel leak).
+    "write_text write_bytes read_text read_bytes open unlink rmdir "
+    "rename replace rmtree touch mkdir symlink_to hardlink_to chmod "
+    "chown".split())
 # Module roots whose attribute access is treated as dangerous. The bare
 # name `os.open`, `pathlib.Path.write_text`, `shutil.rmtree` are caught;
 # a custom class with its own `open()` method is left alone.
@@ -192,7 +195,20 @@ def _validate_safety(tree: ast.Module) -> str | None:
                 # module — a user-defined `Door.open()` is fine
                 return (f"forbidden attribute on dangerous module: "
                         f".{fn.attr}()")
+        elif isinstance(node, ast.Name):
+            # ANY reference to a forbidden builtin, not just direct calls:
+            # `e = eval` / `g = getattr` aliasing never appears as a Call
+            # through the forbidden name — it slipped both gates and the
+            # skill then executed eval/getattr in-process at host privilege.
+            if node.id in _FORBIDDEN_CALLS:
+                return f"forbidden name referenced: {node.id}"
         elif isinstance(node, ast.Attribute):
+            # Forbidden attribute in ANY context (not just called):
+            # `w = Path.write_text` aliasing evaded the Call-only check.
+            if node.attr in _FORBIDDEN_ATTRS \
+                    and _attr_root_is_dangerous(node, dangerous):
+                return (f"forbidden attribute on dangerous module: "
+                        f".{node.attr}")
             if node.attr.startswith("__") and node.attr.endswith("__"):
                 return f"dunder access forbidden: {node.attr}"
             # allowed modules re-export dangerous ones (random._os,
@@ -203,6 +219,32 @@ def _validate_safety(tree: ast.Module) -> str | None:
         elif isinstance(node, ast.Global):
             return "global statements forbidden in skills"
     return None
+
+
+def _bounded_call(fn, timeout_s: float = 5.0):
+    """Run fn() on a daemon thread with a hard join timeout.
+
+    Returns (value, None) or (None, exception-or-TimeoutError). A wedged
+    thread is abandoned (daemon) — Python cannot kill threads; the
+    authoring gate must never hang forever on `while True: pass`.
+    """
+    import threading
+    box: dict = {}
+
+    def _run() -> None:
+        try:
+            box["v"] = fn()
+        except BaseException as e:  # noqa: BLE001 — reported to caller
+            box["e"] = e
+
+    t = threading.Thread(target=_run, daemon=True, name="skill-gate")
+    t.start()
+    t.join(timeout_s)
+    if t.is_alive():
+        return None, TimeoutError(f"exceeded {timeout_s:g}s budget")
+    if "e" in box:
+        return None, box["e"]
+    return box.get("v"), None
 
 
 def _run_tests(skill: Skill, namespace: dict) -> str | None:
@@ -217,10 +259,10 @@ def _run_tests(skill: Skill, namespace: dict) -> str | None:
             return f"test {i} is not an object"
         args = t.get("args") or {}
         expect = str(t.get("expect", ""))
-        try:
-            got = str(fn(**args))
-        except Exception as e:
-            return f"test {i} raised {type(e).__name__}: {e}"
+        _val, _err = _bounded_call(lambda: fn(**args), timeout_s=5.0)
+        if _err is not None:
+            return f"test {i} raised {type(_err).__name__}: {_err}"
+        got = str(_val)
         if expect and expect not in got:
             return (f"test {i} failed: expected {expect!r} in output, "
                     f"got {got[:120]!r}")
@@ -318,7 +360,13 @@ class SkillForge:
             module = importlib.util.module_from_spec(spec)
             sys.modules[spec.name] = module
             try:
-                spec.loader.exec_module(module)
+                # Bounded exec: module top-level code used to run
+                # unbounded in-process (`while True` at import hung
+                # author() forever during the validation gate itself).
+                _v, _err = _bounded_call(
+                    lambda: spec.loader.exec_module(module), timeout_s=5.0)
+                if _err is not None:
+                    raise _err
             finally:
                 sys.modules.pop(spec.name, None)
             return module.__dict__
@@ -603,7 +651,12 @@ def make_skill_tool(skill: dict) -> Tool:
     tool_name = skill.get("tool_name") or _sanitize_tool_name(name)
 
     def _handle_skill(task: str | None = None, **kwargs) -> str:
-        return f"SKILL {name} INSTRUCTIONS:\n{skill['instructions']}"
+        out = f"SKILL {name} INSTRUCTIONS:\n{skill['instructions']}"
+        # The optional task arg was accepted and silently DISCARDed though
+        # the description promises it "gives the skill extra context".
+        if task:
+            out += f"\n\nTask context: {str(task)[:2000]}"
+        return out
 
     return Tool(
         name=tool_name,

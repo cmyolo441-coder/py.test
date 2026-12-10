@@ -106,7 +106,12 @@ def observations_from_log(log: EventLog) -> list[Observation]:
                 score = float(raw)
             except (TypeError, ValueError):
                 score = 0.0
-            current["outcome"] = min(1.0, max(0.0, score / 100.0 if score > 1 else score))
+            # Producer seals score on a 0..100 scale (agent._score_turn):
+            # ALWAYS /100. The old `score/100 if score>1 else score` made
+            # score=1 (a terrible turn) outcome 1.0 (perfect) while 1.01
+            # collapsed to 0.0101 — a 99-point discontinuity poisoning
+            # every downstream correlation.
+            current["outcome"] = min(1.0, max(0.0, score / 100.0))
     if current is not None:
         turns.append(current)
     out = []

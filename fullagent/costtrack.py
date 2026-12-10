@@ -26,6 +26,23 @@ import threading
 from typing import Any, Dict, Optional
 
 COST_DIR = os.path.join(os.environ.get("FULLAGENT_HOME") or os.path.join(os.path.expanduser("~"), ".fullagent"), "cost")
+_INITIAL_COST_DIR = COST_DIR
+
+
+def _cost_dir() -> str:
+    """Resolve the cost dir the SAME way fullagent.config resolves APP_DIR
+    (writable fallback included). The legacy $FULLAGENT_HOME-or-home
+    derivation pointed /cost at an unwritable tree whenever config had
+    fallen back to its tmp home. A monkeypatched COST_DIR still wins."""
+    if COST_DIR != _INITIAL_COST_DIR:
+        return COST_DIR
+    try:
+        from . import config as _cfg
+        if os.environ.get("FULLAGENT_HOME"):
+            return str(_cfg._pick_app_dir() / "cost")
+        return str(_cfg.APP_DIR / "cost")
+    except Exception:
+        return COST_DIR
 
 _FILENAME_RE = re.compile(r"[^A-Za-z0-9_.-]")
 
@@ -54,7 +71,7 @@ def _safe_session_id(session_id: Optional[str]) -> str:
 
 
 def _persist_path(session_id: Optional[str]) -> str:
-    return os.path.join(COST_DIR, _safe_session_id(session_id) + ".json")
+    return os.path.join(_cost_dir(), _safe_session_id(session_id) + ".json")
 
 
 def pricing_for(model_id: Optional[str]) -> tuple[float, float]:
@@ -115,7 +132,7 @@ class CostTracker:
 
     def save(self) -> None:
         try:
-            os.makedirs(COST_DIR, exist_ok=True)
+            os.makedirs(_cost_dir(), exist_ok=True)
             path = _persist_path(self.session_id)
             # atomic write: a crash mid-dump (or two writers racing) must
             # never leave truncated JSON that load() silently resets to $0
@@ -192,14 +209,41 @@ class CostTracker:
 # The tracker for module-level helpers; set by register().
 _tracker: Optional[CostTracker] = None
 _tracker_lock = threading.Lock()
+_trackers_by_session: Dict[str, CostTracker] = {}
 
 
 def _get_tracker(session_id: Optional[str] = None) -> CostTracker:
+    """Per-session tracker cache. An explicit session_id always returns
+    THAT session's tracker (the old singleton ignored the argument and
+    kept the first session forever — after a switch, costs were written
+    to the previous session's file). No argument = legacy latest."""
     global _tracker
     with _tracker_lock:
+        if session_id is not None:
+            key = _safe_session_id(session_id)
+            tr = _trackers_by_session.get(key)
+            if tr is None:
+                tr = CostTracker(session_id)
+                _trackers_by_session[key] = tr
+            return tr
         if _tracker is None:
             _tracker = CostTracker(session_id)
+            _trackers_by_session[_safe_session_id(session_id)] = _tracker
         return _tracker
+
+
+def reseat_for_session(agent: Any, session_id: Optional[str]) -> CostTracker:
+    """Point ``agent.cost_tracker`` (and the module-level tracker) at
+    `session_id`'s tracker. Called on session switch/create/resume."""
+    global _tracker
+    tracker = _get_tracker(session_id)
+    with _tracker_lock:
+        _tracker = tracker
+    try:
+        agent.cost_tracker = tracker
+    except Exception:
+        pass
+    return tracker
 
 
 def get_cost_tracker() -> CostTracker:
@@ -238,6 +282,11 @@ def handle_cost(ui, arg: str) -> None:
             f"  output:    {_fmt_num(totals['out_tokens'])} tokens",
             f"  estimated: ${totals['cost_usd']:.2f}",
         ]
+        if len(totals["by_model"]) == 1:
+            _only = next(iter(totals["by_model"].values()))
+            if not _only.get("pricing_known"):
+                lines.append("  (pricing unknown for this model — "
+                             "estimated $0.00 is a placeholder)")
         if len(totals["by_model"]) > 1:
             lines.append("  by model:")
             for mid, b in totals["by_model"].items():
@@ -273,13 +322,9 @@ def register(agent: Any) -> None:
     ``register`` itself is duck-typed: a plain object with ``session_id``
     is enough, and it never raises.
     """
-    global _tracker
     try:
         session_id = getattr(agent, "session_id", None)
-        tracker = CostTracker(session_id)
-        agent.cost_tracker = tracker
-        with _tracker_lock:
-            _tracker = tracker
+        reseat_for_session(agent, session_id)
     except Exception:
         pass
 

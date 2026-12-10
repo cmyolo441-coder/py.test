@@ -35,7 +35,7 @@ __all__ = ["Rule", "Violation", "compile_rules", "check", "repair_note",
 
 _REPLY = ("reply", "replies", "response", "responses", "answer", "answers",
           "message", "messages", "output", "outputs")
-_QUOTE = r"[\"“”‘’'`«»]([^\"“”‘’'`«»\n]{2,60})[\"“”‘’'`«»]"
+_QUOTE = r"[\"“”‘’'`«»]([^\"“”‘’'`«»\n]{2,200})[\"“”‘’'`«»]"
 _FORBID = re.compile(
     r"(?:never|don'?t|do not|must not|should not|shouldn'?t|avoid|stop|"
     r"mat|kabhi nahi)\s+(?:ever\s+)?(?:say|use|write|output|include|print|"
@@ -56,7 +56,10 @@ _LIMIT = re.compile(
     r"sentences?)", re.I)
 _NO_EMOJI = re.compile(
     r"(?:\bno\b|never|don'?t|do not|avoid|without|zero|ban(?:ned)?)\s+"
-    r"(?:use\s+|using\s+|any\s+)?emoji", re.I)
+    r"(?:use\s+|using\s+|any\s+|output\s+|write\s+|include\s+|post\s+)?"
+    r"emojis?\b"
+    r"|emojis?\s+(?:are\s+)?(?:forbidden|banned|not allowed|prohibited)",
+    re.I)
 _NO_MD = re.compile(
     r"(?:\bno\b|never|don'?t|do not|avoid|without|plain text)\s*"
     r"(?:use\s+|using\s+|any\s+)?(?:markdown|md formatting|bold|"
@@ -107,7 +110,8 @@ def _sentences(text: str) -> List[str]:
         for part in re.split(r"(?<=[.!?।])\s+", line):
             part = part.strip()
             if part:
-                out.append(part[:400])
+                out.append(part)  # no 400-char cut: rules past char 400
+                # of a long sentence were silently dropped
     return out
 
 
@@ -135,15 +139,21 @@ def compile_rules(prompt: str, max_rules: int = 60) -> Tuple[Rule, ...]:
     for s in _sentences(prompt):
         for m in _FORBID.finditer(s):
             add("forbid", m.group(1).strip(), 0, s)
+        # starts/ends: the regex itself (verb + with + quoted phrase) is
+        # specific enough — gating on _addresses_reply dropped plain
+        # "Start with \"Boss\" every time" (no reply-word in the sentence).
+        m = _STARTS.search(s)
+        if m:
+            add("starts", m.group(1).strip(), 0, s)
+        m = _ENDS.search(s)
+        if m:
+            add("ends", m.group(1).strip(), 0, s)
         if _addresses_reply(s):
-            m = _STARTS.search(s)
-            if m:
-                add("starts", m.group(1).strip(), 0, s)
-            m = _ENDS.search(s)
-            if m:
-                add("ends", m.group(1).strip(), 0, s)
-            m = _LIMIT.search(s)
-            if m and any(w in s.lower() for w in _REPLY):
+            # EVERY limit in the sentence ("under 5 words and under 2
+            # lines" compiles both — finditer, not just the first)
+            for m in _LIMIT.finditer(s):
+                if not any(w in s.lower() for w in _REPLY):
+                    continue
                 unit = m.group(2).lower().rstrip("s")
                 kind = {"word": "max_words", "character": "max_chars",
                         "char": "max_chars", "line": "max_lines",
@@ -152,8 +162,7 @@ def compile_rules(prompt: str, max_rules: int = 60) -> Tuple[Rule, ...]:
                     add(kind, "", int(m.group(1)), s)
         if _NO_EMOJI.search(s):
             add("no_emoji", "", 0, s)
-        if _NO_MD.search(s) and ("markdown" in s.lower()
-                                 or "plain text" in s.lower()):
+        if _NO_MD.search(s):
             add("no_markdown", "", 0, s)
         m = _LANG.search(s)
         if m and m.group(1).lower() in (
@@ -172,6 +181,18 @@ def _prose(reply: str) -> str:
     return _INLINE.sub(" ", _FENCE.sub(" ", reply))
 
 
+_ZERO_WIDTH = re.compile(r"[​-‏﻿⁠]")
+
+
+def _normalize_for_match(s: str) -> str:
+    """Normalize for forbid-matching: strip zero-width/format chars and
+    markdown emphasis markers, so "As an *AI*" and "As\\u200b an AI"
+    cannot evade a substring ban. Applied to BOTH sides equally."""
+    s = _ZERO_WIDTH.sub("", s)
+    s = s.replace("*", "").replace("_", "")
+    return s
+
+
 def check(reply: str, rules: Tuple[Rule, ...]) -> List[Violation]:
     """Verify a final reply. Returns [] for empty/tool-only replies."""
     if not reply or not reply.strip() or not rules:
@@ -179,11 +200,13 @@ def check(reply: str, rules: Tuple[Rule, ...]) -> List[Violation]:
     text = reply.strip()
     prose = _prose(text).strip()
     low = prose.lower()
+    low_norm = _normalize_for_match(low)
     out: List[Violation] = []
     for r in rules:
         k = r.kind
         if k == "forbid":
-            if r.arg.lower() in low:
+            if r.arg.lower() in low or \
+                    _normalize_for_match(r.arg.lower()) in low_norm:
                 out.append(Violation(r, f'contains forbidden "{r.arg}"'))
         elif k == "starts":
             if not text.lower().lstrip("*_#> \t").startswith(r.arg.lower()):
@@ -192,7 +215,9 @@ def check(reply: str, rules: Tuple[Rule, ...]) -> List[Violation]:
             if not text.lower().rstrip("*_ \t\n").endswith(r.arg.lower()):
                 out.append(Violation(r, f'must end with "{r.arg}"'))
         elif k == "max_words":
-            n = len(prose.split())
+            # Length rules count code too (a reply entirely fenced was
+            # exempt from every limit when counted on prose only).
+            n = len(text.split())
             if n > r.n:
                 out.append(Violation(r, f"{n} words, limit {r.n}"))
         elif k == "max_chars":
@@ -203,7 +228,7 @@ def check(reply: str, rules: Tuple[Rule, ...]) -> List[Violation]:
             if n > r.n:
                 out.append(Violation(r, f"{n} lines, limit {r.n}"))
         elif k == "max_sentences":
-            n = len(_SENT.findall(prose))
+            n = len(_SENT.findall(text))
             if n > r.n:
                 out.append(Violation(r, f"{n} sentences, limit {r.n}"))
         elif k == "no_emoji":

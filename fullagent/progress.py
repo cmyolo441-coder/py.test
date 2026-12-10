@@ -61,7 +61,10 @@ class ProgressTracker:
 
     def start(self, label: str, total: int) -> str:
         """Begin tracking ``label`` (expects ``total`` units); return its id."""
-        label = str(label if label is not None else "").strip() or "task"
+        # Clip + single-line the label: it renders verbatim on every
+        # frame uncapped (a 5k-char label rebuilt 200 lines/frame).
+        label = (str(label if label is not None else "")
+                 .replace("\n", " ").replace("\r", " ").strip()[:80] or "task")
         try:
             total = int(total)
         except (TypeError, ValueError, OverflowError):
@@ -70,6 +73,10 @@ class ProgressTracker:
         pid = uuid.uuid4().hex[:8]
         with self._lock:
             self._prune_locked(PRUNE_AFTER_S)
+            # 8-hex ids collide: re-roll instead of silently overwriting
+            # a live tracker.
+            while pid in self._trackers:
+                pid = uuid.uuid4().hex[:8]
             self._trackers[pid] = _Tracker(id=pid, label=label, total=total)
         return pid
 
@@ -170,15 +177,20 @@ class ProgressTracker:
         """
         with self._lock:
             self._prune_locked(PRUNE_AFTER_S)
-            active = [t for t in self._trackers.values() if not t.done]
+            # Snapshot fields UNDER the lock (rendering mutable tracker
+            # objects lock-free allowed torn reads); cap rendered rows.
+            active = [(t.label, t.current, t.total, t.message)
+                      for t in self._trackers.values() if not t.done]
         lines = []
-        for t in active:
-            pct = self._percent(t.current, t.total)
-            bar = self._render_bar(t.current, t.total, width)
-            line = f"{t.label} {bar} {pct}% ({t.current}/{t.total})"
-            if t.message:
-                line += f" — {t.message}"
+        for label, current, total, message in active[:8]:
+            pct = self._percent(current, total)
+            bar = self._render_bar(current, total, width)
+            line = f"{label} {bar} {pct}% ({current}/{total})"
+            if message:
+                line += f" — {str(message)[:80]}"
             lines.append(line)
+        if len(active) > 8:
+            lines.append(f"… +{len(active) - 8} more active task(s)")
         return lines
 
 

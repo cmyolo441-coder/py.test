@@ -155,22 +155,21 @@ class Theater:
         original_branch = self.log.branch
         before = fold(self.log, upto_seq=seq)          # state with the event
         replayed = 0
-        try:
-            self.log.branch = branch
-            for ev in self.log.events(original_branch):
-                if ev.seq <= seq or ev.type in ("kernel.rewind",
-                                                "kernel.branch"):
-                    continue
-                if replayed >= _MAX_CF_REPLAY:
-                    break
-                # deepcopy: append() stores the data dict by reference —
-                # sharing one dict between the original and the replayed
-                # event would alias two branches' histories together
-                self.log.append(ev.type, deepcopy(ev.data), actor="cf",
-                                provenance=ev.provenance)
-                replayed += 1
-        finally:
-            self.log.branch = original_branch
+        # Replay with EXPLICIT branch= appends: mutating log.branch during
+        # replay diverted concurrent turn-thread appends onto the CF
+        # branch (events silently vanished from the real timeline).
+        for ev in self.log.events(original_branch):
+            if ev.seq <= seq or ev.type in ("kernel.rewind",
+                                            "kernel.branch"):
+                continue
+            if replayed >= _MAX_CF_REPLAY:
+                break
+            # deepcopy: append() stores the data dict by reference —
+            # sharing one dict between the original and the replayed
+            # event would alias two branches' histories together
+            self.log.append(ev.type, deepcopy(ev.data), actor="cf",
+                            provenance=ev.provenance, branch=branch)
+            replayed += 1
 
         after = fold(self.log, branch=branch)
         report = {
@@ -218,7 +217,16 @@ def _summary(ev) -> str:
     if ev.type in ("user.message", "assistant.message"):
         return str(d.get("text", ""))[:100]
     if ev.type == "tool.call":
-        return f"{d.get('name', '')} {str(d.get('args'))[:80]}"
+        # Bounded preview WITHOUT str()ing the whole args dict first
+        # (a huge write_file content built a multi-MB string per frame
+        # only for frames() to slice it away).
+        _args = d.get("args")
+        if isinstance(_args, dict):
+            _prev = ", ".join(
+                f"{k}={str(v)[:30]}" for k, v in list(_args.items())[:3])
+        else:
+            _prev = str(_args)[:80]
+        return f"{d.get('name', '')} {_prev}"[:120]
     if ev.type == "tool.result":
         return f"{d.get('name', '')} → {str(d.get('status', ''))}"
     if ev.type == "goal.set":

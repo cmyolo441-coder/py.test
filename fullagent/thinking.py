@@ -30,7 +30,11 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
+import threading
 from typing import Any
+
+_CONFIG_LOCK = threading.Lock()
 
 # ~/.fullagent/config.json — read/written directly, merging other keys, so
 # this module never depends on config.py (and never touches _EMBEDDED_KEYS).
@@ -55,27 +59,42 @@ def _read_config() -> dict:
 def _write_config(data: dict) -> None:
     """Persist, merging with whatever else lives in config.json.
 
-    Best-effort: a failed write must never break a TUI command."""
+    Best-effort: a failed write must never break a TUI command. Unique
+    tmp per write (the fixed ".tmp" name raced concurrent writers)."""
     try:
         os.makedirs(_APP_DIR, exist_ok=True)
-        tmp = _config_path() + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp, _config_path())
+        fd, tmp = tempfile.mkstemp(dir=_APP_DIR, prefix=".config-",
+                                   suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, _config_path())
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
     except OSError:
         pass
 
 
 def _persist_visible(visible: bool) -> None:
-    data = _read_config()
-    data[_CONFIG_KEY] = bool(visible)
-    _write_config(data)
+    # Read-modify-write under one lock: concurrent visible+expanded
+    # persists used to lose one update (both read stale, last won).
+    with _CONFIG_LOCK:
+        data = _read_config()
+        data[_CONFIG_KEY] = bool(visible)
+        _write_config(data)
 
 
 def _persist_expanded(expanded: bool) -> None:
-    data = _read_config()
-    data[_EXPANDED_KEY] = bool(expanded)
-    _write_config(data)
+    with _CONFIG_LOCK:
+        data = _read_config()
+        data[_EXPANDED_KEY] = bool(expanded)
+        _write_config(data)
 
 
 def _load_visible() -> bool:
@@ -177,7 +196,7 @@ def format_thinking(text: str, collapsed: bool = True) -> str:
     Collapsed: first 2 lines + "… (N more lines, /thinking to expand)".
     Expanded: the full text. Both are dim + indented. "" in, "" out.
     """
-    text = (text or "").strip()
+    text = ("" if text is None else str(text)).strip()
     if not text:
         return ""
     lines = text.splitlines()

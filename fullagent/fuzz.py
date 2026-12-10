@@ -246,16 +246,31 @@ class Fuzzer:
              invariant: Callable | None = None, name: str = "",
              timeout: float = DEFAULT_CALL_TIMEOUT) -> FuzzReport:
         # fail fast on bad input — a negative iteration count or a
-        # non-callable target is a caller bug, not a fuzz finding
+        # non-callable target is a caller bug, not a fuzz finding.
+        # inf/NaN raise OverflowError from int()/float() checks below —
+        # convert ALL of it to the documented ValueError.
+        import math as _math
         if not callable(target):
             raise ValueError("target must be callable")
-        if iterations is None or int(iterations) < 0:
+        try:
+            iterations_i = int(iterations)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"iterations must be >= 0, got {iterations!r}") from None
+        if iterations_i < 0:
             raise ValueError(f"iterations must be >= 0, got {iterations!r}")
-        if nargs is None or int(nargs) < 0:
+        try:
+            nargs_i = int(nargs)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"nargs must be >= 0, got {nargs!r}") from None
+        if nargs_i < 0:
             raise ValueError(f"nargs must be >= 0, got {nargs!r}")
-        if timeout is None or float(timeout) <= 0:
+        try:
+            timeout_f = float(timeout)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"timeout must be positive, got {timeout!r}") from None
+        if not _math.isfinite(timeout_f) or timeout_f <= 0:
             raise ValueError(f"timeout must be positive, got {timeout!r}")
-        iterations, nargs, timeout = int(iterations), int(nargs), float(timeout)
+        iterations, nargs, timeout = iterations_i, nargs_i, timeout_f
         report = FuzzReport(target=name or getattr(target, "__name__",
                                                    "target"))
         self.log.append("fuzz.run",

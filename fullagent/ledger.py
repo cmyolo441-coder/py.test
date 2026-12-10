@@ -213,14 +213,35 @@ class RuleLedger:
         already importance-ranked, so we keep the top-K whose serialized
         forms fit. The ranking means the KEPT rules are the ones the
         anchor should cite."""
-        limit = max_chars or self.size_for_budget(self.doc_chars)
+        # max_chars=0 is a REAL limit (0 entries fit), not "use default".
+        if max_chars is None:
+            limit = self.size_for_budget(self.doc_chars)
+        else:
+            try:
+                limit = max(0, int(max_chars))
+            except (TypeError, ValueError, OverflowError):
+                limit = self.size_for_budget(self.doc_chars)
         out: list[LedgerEntry] = []
         used = 0
         truncated = False
         for e in self.entries:
             w = len(e.xml()) + 1
-            if used + w > limit and out:
+            if used + w > limit:
                 truncated = True
+                if not out:
+                    # Single oversize FIRST entry: include a truncated
+                    # copy that fits instead of silently exceeding the
+                    # budget while reporting truncated=False.
+                    import dataclasses as _dc
+                    esc = (e.text.replace("&", "&amp;")
+                           .replace("<", "&lt;").replace(">", "&gt;")
+                           .replace('"', "&quot;"))
+                    overhead = len(e.xml()) - len(esc)
+                    avail = limit - overhead - 1
+                    if avail >= 20:
+                        copy_e = _dc.replace(
+                            e, text=e.text[:avail].rstrip())
+                        out.append(copy_e)
                 break
             out.append(e)
             used += w
@@ -325,10 +346,13 @@ def diff_ledgers(old: RuleLedger, new: RuleLedger) -> LedgerDiff:
     """Structured change report between two ledgers. Identity is by
     content fingerprint (doc_id + rule text), not rule_id, so a hot
     reload that renumbers rules still diffs cleanly."""
-    old_by_fp = {hashlib.sha256(e.text.encode()).hexdigest()[:10]: e
-                 for e in old.entries}
-    new_by_fp = {hashlib.sha256(e.text.encode()).hexdigest()[:10]: e
-                 for e in new.entries}
+    def _fp(e) -> str:
+        # errors="replace": lone surrogates in rule text crashed encode().
+        return hashlib.sha256(
+            e.text.encode("utf-8", "replace")).hexdigest()[:10]
+
+    old_by_fp = {_fp(e): e for e in old.entries}
+    new_by_fp = {_fp(e): e for e in new.entries}
     d = LedgerDiff()
     for fp, ne in new_by_fp.items():
         oe = old_by_fp.get(fp)
@@ -344,8 +368,15 @@ def diff_ledgers(old: RuleLedger, new: RuleLedger) -> LedgerDiff:
             else:
                 d.added.append(ne)
         else:
+            # Privilege-bearing fields count as changes too: a
+            # source_level/specificity change with identical text is a
+            # real diff (anchors/priorities must re-seal), not "unchanged".
             if (oe.importance != ne.importance
-                    or oe.scope != ne.scope):
+                    or oe.scope != ne.scope
+                    or getattr(oe, "source_level", None)
+                    != getattr(ne, "source_level", None)
+                    or getattr(oe, "specificity", None)
+                    != getattr(ne, "specificity", None)):
                 d.changed.append((oe, ne))
             else:
                 d.unchanged.append(ne)

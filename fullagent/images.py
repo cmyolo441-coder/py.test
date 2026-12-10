@@ -194,20 +194,18 @@ def load_image(path: Any) -> Tuple[Optional[str], Optional[bytes],
         return None, None, f"file not found: {p}"
     if not p.is_file():
         return None, None, f"not a file: {p}"
+    # Bounded read through the opened fd: stat-then-read_bytes raced a
+    # growing/sparse file and could load unbounded bytes past the cap.
     try:
-        size = p.stat().st_size
-    except OSError as e:
-        return None, None, f"cannot stat file: {e}"
-    if size > MAX_IMAGE_BYTES:
-        return (None, None,
-                f"file is {size:,} bytes, over the "
-                f"{MAX_IMAGE_BYTES:,} byte (10 MiB) limit")
-    if size == 0:
-        return None, None, "file is empty"
-    try:
-        data = p.read_bytes()
+        with open(p, "rb") as fh:
+            data = fh.read(MAX_IMAGE_BYTES + 1)
     except OSError as e:
         return None, None, f"cannot read file: {e}"
+    if len(data) > MAX_IMAGE_BYTES:
+        return (None, None,
+                f"file is over the {MAX_IMAGE_BYTES:,} byte (10 MiB) limit")
+    if not data:
+        return None, None, "file is empty"
     mime = detect_mime(data)
     if mime is None:
         return (None, None,

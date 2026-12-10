@@ -216,8 +216,11 @@ def compile_directives(
       5. Constraint sentences (format, tone, length) → session rules
     Returns (directives, next_seq).
     """
+    if not isinstance(source_text, str):
+        source_text = "" if source_text is None else str(source_text)
     dirs: list[Directive] = []
     seq = base_seq
+    _seen_texts: set[str] = set()
 
     # 1. Headings
     for m in _HEADING_RE.finditer(source_text):
@@ -225,6 +228,9 @@ def compile_directives(
         rule_text = m.group(2).strip()
         if len(rule_text) < 4:
             continue
+        if rule_text.lower() in _seen_texts:
+            continue  # same rule extracted by an earlier pass — once only
+        _seen_texts.add(rule_text.lower())
         pattern, spec = _infer_pattern(rule_text)
         dirs.append(Directive(
             rule_id=directive_id(rule_text, source_level, seq),
@@ -242,6 +248,9 @@ def compile_directives(
         num, rule_text = m.group(1), m.group(2).strip()
         if len(rule_text) < 6:
             continue
+        if rule_text.lower() in _seen_texts:
+            continue
+        _seen_texts.add(rule_text.lower())
         pattern, spec = _infer_pattern(rule_text)
         dirs.append(Directive(
             rule_id=directive_id(rule_text, source_level, seq),
@@ -259,6 +268,9 @@ def compile_directives(
         rule_text = m.group(1).strip()
         if len(rule_text) < 6:
             continue
+        if rule_text.lower() in _seen_texts:
+            continue
+        _seen_texts.add(rule_text.lower())
         pattern, spec = _infer_pattern(rule_text)
         dirs.append(Directive(
             rule_id=directive_id(rule_text, source_level, seq),
@@ -279,6 +291,9 @@ def compile_directives(
             continue
         if not _IMPERATIVE_RE.search(s):
             continue
+        if s.lower() in _seen_texts:
+            continue
+        _seen_texts.add(s.lower())
         seq += 1
         pattern, spec = _infer_pattern(s)
         dirs.append(Directive(

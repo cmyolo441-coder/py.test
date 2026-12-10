@@ -133,8 +133,9 @@ def _run_hook_command(command: str, env: dict) -> tuple[int | None, str, str]:
         _log.warning("hooks: command timed out after %ss: %s",
                      HOOK_TIMEOUT_S, command[:200])
         return None, "", f"hook timed out after {HOOK_TIMEOUT_S}s"
-    except Exception as e:  # noqa: BLE001 — fail-open
-        _log.warning("hooks: command failed to run: %s", e)
+    except Exception as e:  # noqa: BLE001 — fail-open by design (rc=None)
+        _log.error("hooks: command failed to run (PRETOOL BLOCK BYPASSED "
+                   "for this call): %s: %s", command[:120], e)
         return None, "", f"hook failed to run: {e}"
 
 
@@ -159,10 +160,24 @@ def _put_json(env: dict, name: str, text: str, files: list) -> None:
     env[base + "_TRUNCATED"] = "1"
 
 
+# Env allowlist for hook commands. Hook scripts (often third-party
+# lint/format tools) must NEVER inherit the agent's full environment:
+# every API key/secret in the parent env would otherwise be handed to
+# arbitrary hook code — and a single oversized inherited variable could
+# also make the spawn itself fail (E2BIG), silently bypassing a blocking
+# PreToolUse hook. Hooks that need more can read their own config files.
+_HOOK_ENV_ALLOWLIST = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE",
+                       "TERM", "TZ", "TMPDIR", "SHELL", "USER", "LOGNAME",
+                       "FULLAGENT_HOME")
+
+
 def _hook_env(tool_name: str, args: dict, result: object = None,
               files: list | None = None) -> dict:
     files = files if files is not None else []
-    env = dict(os.environ)
+    env = {k: os.environ[k] for k in _HOOK_ENV_ALLOWLIST if k in os.environ}
+    for k, v in os.environ.items():
+        if k.startswith("XDG_"):
+            env[k] = v
     env["HOOK_TOOL"] = tool_name or ""
     try:
         _put_json(env, "HOOK_ARGS_JSON", json.dumps(args or {}, default=str),

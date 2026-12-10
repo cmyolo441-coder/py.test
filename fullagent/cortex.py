@@ -288,6 +288,8 @@ class BudgetGovernor:
 
     def set_limit(self, axis: str, value) -> str:
         """Raise/lower one budget axis: steps | usd | tokens | files."""
+        if not isinstance(axis, str):
+            raise ValueError("axis must be one of: files, steps, tokens, usd")
         axis = axis.strip().lower()
         limits = {"steps": ("max_steps", int), "usd": ("max_usd", float),
                   "tokens": ("max_tokens", int), "files": ("max_files", int)}
@@ -297,8 +299,14 @@ class BudgetGovernor:
         attr, cast = limits[axis]
         try:
             value = cast(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ValueError(f"{axis} budget must be a number, "
+                             f"got {value!r}") from None
+        # NaN silently disabled the USD budget (every comparison False);
+        # negative steps paused forever. Require finite, non-negative.
+        import math as _math
+        if not _math.isfinite(float(value)) or float(value) < 0:
+            raise ValueError(f"{axis} budget must be finite and >= 0, "
                              f"got {value!r}")
         setattr(self.budget, attr, value)
         self._last_reason = ""

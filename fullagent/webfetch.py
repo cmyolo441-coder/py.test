@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import http.client
 import ipaddress
 import json
 import os
@@ -285,36 +286,142 @@ def _host_error(host: str | None) -> str:
         return f"blocked cloud-metadata host: {host}"
     try:
         infos = socket.getaddrinfo(h, None, proto=socket.IPPROTO_TCP)
-    except OSError:
-        return ""  # unresolvable: let urlopen report the network error
+    except (OSError, ValueError):
+        # Fail CLOSED: a resolver error must not become "no recorded
+        # block" while the real connect re-resolves (second answer may
+        # succeed with a private IP — DNS rebinding TOCTOU).
+        return f"blocked: could not resolve host {host} (fail-closed)"
     for info in infos:
         try:
             ip = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
         except ValueError:
             continue
-        # RFC 2544 benchmarking range (198.18.0.0/15) is NOT a host-local
-        # address: it is never assigned to a real service, and NAT/gateway
-        # runtimes (including this VM's egress gateway) answer DNS with
-        # it for public hosts. Blocking it made every fetch fail there.
-        # Loopback, RFC1918 private, link-local (incl. 169.254.169.254
-        # metadata) and other non-global addresses stay blocked.
-        if (ip.version == 4
-                and ip in ipaddress.ip_network("198.18.0.0/15")):
-            continue
-        if not ip.is_global:
-            # loopback / private / link-local (169.254.169.254) / CGNAT
+        if _ip_is_blocked(ip):
             return f"blocked non-public address for {host}: {ip}"
-        if ip.version == 6:
-            # An IPv4 address embedded in IPv6 (IPv4-mapped, NAT64
-            # 64:ff9b::/96) reaches that IPv4 host: 64:ff9b::7f00:1 is
-            # "global" to ipaddress but lands on 127.0.0.1 via NAT64.
-            embedded = ip.ipv4_mapped
-            if embedded is None and ip in ipaddress.ip_network(
-                    "64:ff9b::/96"):
-                embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
-            if embedded is not None and not embedded.is_global:
-                return f"blocked non-public address for {host}: {ip}"
     return ""
+
+
+def _embedded_ipv4(ip):
+    """IPv4 embedded in an IPv6 address, across the transition mechanisms
+    that actually reach that IPv4 host: ::ffff:0:0/96 (v4-mapped),
+    64:ff9b::/96 (NAT64 well-known), ::/96 (v4-compatible — ::a9fe:a9fe
+    is 169.254.169.254 and is_global to ipaddress!), and 2002::/16
+    (6to4, IPv4 in bits 16..48)."""
+    if ip.version != 6:
+        return None
+    mapped = ip.ipv4_mapped
+    if mapped is not None:
+        return mapped
+    n = int(ip)
+    if ip in ipaddress.ip_network("64:ff9b::/96") \
+            or ip in ipaddress.ip_network("::/96"):
+        return ipaddress.IPv4Address(n & 0xFFFFFFFF)
+    if ip in ipaddress.ip_network("2002::/16"):
+        return ipaddress.IPv4Address((n >> 80) & 0xFFFFFFFF)
+    return None
+
+
+def _ip_is_blocked(ip) -> bool:
+    """True when connecting to `ip` must be refused by the SSRF guard."""
+    # RFC 2544 benchmarking range (198.18.0.0/15) is NOT a host-local
+    # address: it is never assigned to a real service, and NAT/gateway
+    # runtimes (including this VM's egress gateway) answer DNS with
+    # it for public hosts. Blocking it made every fetch fail there.
+    # Loopback, RFC1918 private, link-local (incl. 169.254.169.254
+    # metadata) and other non-global addresses stay blocked.
+    if (ip.version == 4
+            and ip in ipaddress.ip_network("198.18.0.0/15")):
+        return False
+    if not ip.is_global:
+        return True
+    embedded = _embedded_ipv4(ip)
+    if embedded is not None and not (
+            embedded.version == 4
+            and embedded in ipaddress.ip_network("198.18.0.0/15")) \
+            and not embedded.is_global:
+        return True
+    return False
+
+
+def _resolve_public_ip(host: str) -> tuple[str | None, str]:
+    """Resolve + validate at CONNECT time and return the IP to dial.
+
+    This is the TOCTOU fix: _host_error() checks one DNS answer, then
+    urlopen re-resolves and may get another (TTL-0 rebinding). The pinned
+    connection classes below dial exactly the validated IP returned here
+    (with the original hostname kept for Host/SNI), so check and connect
+    can never see different answers. Fail-closed on any error, and on
+    ANY non-public address in the answer set (mixed-record smuggling).
+    """
+    h = (host or "").strip().strip("[]").rstrip(".").lower()
+    if not h:
+        return None, "URL has no host"
+    try:
+        infos = socket.getaddrinfo(h, None, proto=socket.IPPROTO_TCP)
+    except (OSError, ValueError) as e:
+        return None, f"could not resolve host {host} (fail-closed): {e}"
+    first: str | None = None
+    for info in infos:
+        try:
+            ip_str = str(info[4][0]).split("%", 1)[0]
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if _ip_is_blocked(ip):
+            return None, f"blocked non-public address for {host}: {ip}"
+        if first is None:
+            first = ip_str
+    if first is None:
+        return None, f"could not resolve host {host} (fail-closed)"
+    return first, ""
+
+
+# Local interface addresses getaddrinfo can return for a public name via
+# /etc/hosts poisoning are covered by _ip_is_blocked (non-global ranges).
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTP connection that dials the validated IP, not a re-resolution."""
+
+    def connect(self):
+        ip, err = _resolve_public_ip(self.host)
+        if err:
+            raise urllib.error.URLError(err)
+        self.sock = socket.create_connection(
+            (ip, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS variant: dial the validated IP, keep SNI/cert hostname."""
+
+    def connect(self):
+        ip, err = _resolve_public_ip(self.host)
+        if err:
+            raise urllib.error.URLError(err)
+        self.sock = socket.create_connection(
+            (ip, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self._tunnel()
+        self.sock = self._context.wrap_socket(
+            self.sock, server_hostname=self.host)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req, **kw):
+        if req.has_proxy():
+            # A proxy resolves remotely — local pinning would break it
+            # (and the guard already validated the host locally).
+            return super().http_open(req, **kw)
+        return self.do_open(_PinnedHTTPConnection, req, **kw)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req, **kw):
+        if req.has_proxy():
+            return super().https_open(req, **kw)
+        return self.do_open(_PinnedHTTPSConnection, req, **kw)
 
 
 class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -336,8 +443,12 @@ class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _open(req, timeout):
-    """urlopen with per-hop redirect validation."""
-    opener = urllib.request.build_opener(_ValidatingRedirectHandler())
+    """urlopen with per-hop redirect validation + connect-time IP pinning
+    (no check-then-re-resolve TOCTOU between _validate_url and connect)."""
+    opener = urllib.request.build_opener(
+        _ValidatingRedirectHandler(),
+        _PinnedHTTPHandler(),
+        _PinnedHTTPSHandler())
     return opener.open(req, timeout=timeout)
 
 
@@ -398,7 +509,22 @@ def fetch_text(url: str, timeout: int = DEFAULT_TIMEOUT,
             if final_err:
                 return {"error": f"redirect blocked: {final_err}"}
             content_type = resp.headers.get("Content-Type", "")
-            raw = resp.read(MAX_HTML_BYTES)
+            # Total deadline, not just per-recv timeout: a drip server
+            # (1 byte per socket-timeout window) previously held the
+            # fetch open forever, resetting the timer on every chunk.
+            deadline = time.monotonic() + max(1.0, float(timeout or 20))
+            chunks: list[bytes] = []
+            remaining = MAX_HTML_BYTES
+            while remaining > 0:
+                if time.monotonic() > deadline:
+                    raise TimeoutError(
+                        f"fetch exceeded total deadline of {timeout}s")
+                chunk = resp.read(min(65536, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw = b"".join(chunks)
     except Exception as e:
         return {"error": f"{type(e).__name__}: {e}"}
 
@@ -519,6 +645,7 @@ if __name__ == "__main__":
     class _FakeResp:
         def __init__(self, body: bytes, final_url: str):
             self._body = body
+            self._pos = 0
             self.status = 200
             self.headers = _FakeHeaders(
                 {"Content-Type": "text/html; charset=utf-8"})
@@ -528,7 +655,14 @@ if __name__ == "__main__":
             return self._final
 
         def read(self, n=-1):
-            return self._body[:n] if n != -1 else self._body
+            # Stream semantics: each read advances (fetch_text reads in
+            # chunks now; a stateless stub returned the prefix forever).
+            if n == -1:
+                chunk = self._body[self._pos:]
+            else:
+                chunk = self._body[self._pos:self._pos + n]
+            self._pos += len(chunk)
+            return chunk
 
         def __enter__(self):
             return self
@@ -544,6 +678,17 @@ if __name__ == "__main__":
         full = req.full_url if hasattr(req, "full_url") else str(req)
         return _FakeResp(payload, full + "/final")
 
+    # DNS is fail-closed now: give example.test a fake public answer so
+    # the mocked-fetch tests exercise fetch/cache logic, not the resolver.
+    _real_gai = socket.getaddrinfo
+
+    def _fake_gai(host, port, *a, **k):
+        if host == "example.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                     ("93.184.216.34", port or 0))]
+        raise socket.gaierror(f"fake DNS: unknown host {host}")
+
+    socket.getaddrinfo = _fake_gai
     real_open = _open
     _open = _fake_urlopen
     try:
@@ -624,6 +769,7 @@ if __name__ == "__main__":
               "error" in e3 and "OSError" in e3["error"])
     finally:
         _open = real_open
+        socket.getaddrinfo = _real_gai
 
     print("PASS" if _fails == 0 else "FAIL",
           f"- {_fails} failure(s)")

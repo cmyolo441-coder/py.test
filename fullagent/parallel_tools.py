@@ -170,9 +170,17 @@ def dispatch_block(
                     causation_id=causation_id,
                     on_tool_output=on_tool_output,
                 )
+                # Finish EVERY call in the executed batch before honoring
+                # a stop request: the batch already ran to completion, so
+                # skipping finish() for the tail lost their log/cap/loop
+                # accounting (the Agent patched the transcript repairs
+                # over it, but _finish_one never ran for them).
+                _stop = False
                 for tc_b, ev_b in pending[i:j]:
                     if finish(tc_b, ev_b):
-                        return
+                        _stop = True
+                if _stop:
+                    return
                 i = j
                 continue
         tc, ev = pending[i]
