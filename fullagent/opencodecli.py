@@ -65,26 +65,86 @@ def _safe_callback(fn, *args) -> None:
         pass
 
 
+def _build_prompt(model: config.Model, messages: list[dict],
+                  tools: list[dict] | None) -> str:
+    # Firm preamble: the plan agent otherwise answers file tasks with its
+    # OWN read tools (in the empty temp cwd) instead of emitting the
+    # <tool_call> markup the FullAgent loop needs to execute itself.
+    # FORMAT: JSON-escaped tool calls break as soon as a `content`
+    # argument contains raw quotes/newlines (a large write_file is the
+    # classic case — the whole call used to come back as unparsed markup
+    # text and no file was written). The arg_key/arg_value form carries
+    # raw multiline values with zero escaping, so it is preferred for
+    # anything multiline or large.
+    return (
+        "IMPORTANT: You are the model backend for another agent program. "
+        "NEVER use your built-in tools (read, glob, grep, edit, shell, "
+        "web) — not even to peek at files. Your working directory is an "
+        "empty sandbox, not the user's project. To act on the user's "
+        "project, emit <tool_call> blocks and let the caller execute "
+        "them. If no tool is needed, answer in plain text. Never claim "
+        "you performed an action you only described.\n\n"
+        "TOOL CALL FORMAT (overrides the JSON example in the Tools "
+        "section below for multiline values):\n"
+        "<tool_call>TOOLNAME<arg_key>PARAM</arg_key>"
+        "<arg_value>VALUE</arg_value></tool_call>\n"
+        "Repeat <arg_key>/<arg_value> for each parameter. VALUE is raw "
+        "text — newlines and quotes go in exactly as-is, no escaping, "
+        "no markdown fences. Use this form for every call with a "
+        "multiline or large argument (file contents especially); the "
+        "JSON form is acceptable only for small scalar-only calls.\n\n"
+        "LARGE FILES: for a file over ~200 lines, do not emit it in one "
+        "call. write_file the first chunk ending with a unique marker "
+        "line `# __APPEND_NEXT__`, then use edit_file to replace that "
+        "marker with the next chunk plus the marker again; the final "
+        "chunk replaces the marker without re-adding it.\n\n"
+        + devincli.build_prompt(model.id, messages, tools))
+
+
+_RETRY_NUDGE = (
+    "\n\nRETRY — FORMAT CORRECTION: your previous reply contained a "
+    "<tool_call> block that could not be parsed (its JSON was invalid), "
+    "so nothing was executed. Re-emit exactly the same tool call(s) in "
+    "this form and nothing else: "
+    "<tool_call>TOOLNAME<arg_key>PARAM</arg_key>"
+    "<arg_value>VALUE</arg_value></tool_call> — VALUE is raw text, no "
+    "escaping needed, and do not add commentary.")
+
+
 def _run(provider, model: config.Model, effort: config.Effort,
          messages: list[dict], tools: list[dict] | None, timeout: float,
          on_token, on_reasoning, on_tool_start, on_tool_args,
          should_cancel, on_status) -> StreamResult:
     if cancel_requested(should_cancel):
         raise TurnCancelled("opencode cli call cancelled by user")
-    # Firm preamble: the plan agent otherwise answers file tasks with its
-    # OWN read tools (in the empty temp cwd) instead of emitting the
-    # <tool_call> markup the FullAgent loop needs to execute itself.
-    prompt = (
-        "IMPORTANT: You are the model backend for another agent program. "
-        "NEVER use your built-in tools (read, glob, grep, edit, shell, "
-        "web) — not even to peek at files. Your working directory is an "
-        "empty sandbox, not the user's project. To act on the user's "
-        "project, emit <tool_call>{\"name\": \"tool_name\", \"arguments\": "
-        "{...}}</tool_call> blocks exactly as the Tools section below "
-        "specifies and let the caller execute them. If no tool is "
-        "needed, answer in plain text. Never claim you performed an "
-        "action you only described.\n\n"
-        + devincli.build_prompt(model.id, messages, tools))
+    prompt = _build_prompt(model, messages, tools)
+    result = _run_once(provider, model, prompt, tools, timeout,
+                       on_token, on_reasoning, on_tool_start, on_tool_args,
+                       should_cancel, on_status)
+    # Garbled-markup guard: if the reply still contains raw <tool_call>
+    # markup and produced no parsed calls, the user would see markup
+    # dumped as the answer and the tool would never run. Retry ONCE,
+    # silently (tool markup is hidden from the token stream, so the
+    # user has seen nothing yet), with the robust arg-tag format.
+    if not result.tool_calls and "<tool_call" in (result.content or ""):
+        try:
+            retry = _run_once(provider, model, prompt + _RETRY_NUDGE, tools,
+                              timeout, on_token, on_reasoning,
+                              on_tool_start, on_tool_args,
+                              should_cancel, on_status)
+        except TurnCancelled:
+            raise
+        except APIError:
+            return result
+        if retry.tool_calls or "<tool_call" not in (retry.content or ""):
+            return retry
+    return result
+
+
+def _run_once(provider, model: config.Model, prompt: str,
+              tools: list[dict] | None, timeout: float,
+              on_token, on_reasoning, on_tool_start, on_tool_args,
+              should_cancel, on_status) -> StreamResult:
     _safe_callback(on_status, "opencode cli: running plan agent (free)…")
 
     workdir = tempfile.mkdtemp(prefix="fullagent-oc-")
@@ -130,6 +190,25 @@ def _run(provider, model: config.Model, effort: config.Effort,
     text_parts: list[str] = []
     reasoning_parts: list[str] = []
     usage = None
+    # Token display filter (same approach as devincli._emit_safe):
+    # <tool_call> markup is hidden from the live stream — the caller
+    # renders tool events itself (on_tool_start/on_tool_args), so raw
+    # markup in the UI is pure noise. A 32-char holdback keeps a split
+    # "<tool_call" opener from leaking before the pattern can match.
+    emitted = [0]
+    _HOLD = 32
+
+    def _emit_safe(final: bool = False) -> None:
+        if on_token is None:
+            return
+        display = devincli._TOOL_CALL_DISPLAY.sub("", "".join(text_parts))
+        cut = len(display)
+        if not final:
+            cut = max(emitted[0], cut - _HOLD)
+        new = display[emitted[0]:cut]
+        emitted[0] = max(emitted[0], cut)
+        if new:
+            _safe_callback(on_token, new)
     deadline = time.monotonic() + max(1.0, float(timeout or 300))
     try:
         while True:
@@ -162,7 +241,7 @@ def _run(provider, model: config.Model, effort: config.Effort,
                 txt = part.get("text") or ""
                 if txt:
                     text_parts.append(txt)
-                    _safe_callback(on_token, txt)
+                    _emit_safe()
             elif etype == "reasoning":
                 txt = part.get("text") or ""
                 if txt:
@@ -198,6 +277,7 @@ def _run(provider, model: config.Model, effort: config.Effort,
     if cancel_requested(should_cancel):
         raise TurnCancelled("opencode cli call cancelled by user")
 
+    _emit_safe(final=True)
     raw = devincli._strip_summary("".join(text_parts))
     if not raw.strip():
         tail = " ".join(stderr_tail[-3:])[:300]
@@ -291,6 +371,80 @@ def _self_test() -> None:
     assert res.tool_calls[0]["function"]["name"] == "read_file"
     assert res.finish_reason == "tool_calls"
     assert is_opencode_cli(_P())
+    shutil.rmtree(tmp, ignore_errors=True)
+
+    # Scenario 2: malformed JSON tool call (raw newlines + unescaped
+    # quotes in a write_file body) must still parse via salvage — this
+    # was the "markup dumped as answer, file never written" failure.
+    tmp2 = Path(tempfile.mkdtemp(prefix="occli-selftest2-"))
+    fake2 = tmp2 / "fake-opencode2"
+    bad_payload = (
+        '<tool_call>{"name": "write_file", "arguments": {"path": '
+        '"test/x.py", "content": "def f():\n    return "value"\n'
+        'print("done")\n"}}</tool_call>')
+    fake2.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json\n"
+        "print(json.dumps({'type':'text','part':{'type':'text',"
+        "'text': " + repr(bad_payload) + "}}))\n",
+        encoding="utf-8")
+    fake2.chmod(fake2.stat().st_mode | stat.S_IEXEC)
+    wtools = [{"type": "function", "function": {
+        "name": "write_file", "description": "write",
+        "parameters": {"type": "object",
+                       "properties": {"path": {"type": "string"},
+                                      "content": {"type": "string"}}}}}]
+    os.environ[_OPENCODE_BIN_ENV] = str(fake2)
+    try:
+        res2 = chat_blocking(
+            _P(), _M(), _E(),  # type: ignore[arg-type]
+            [{"role": "user", "content": "write test/x.py"}],  # type: ignore[list-item]
+            wtools, timeout=30)
+    finally:
+        if _prev is None:
+            os.environ.pop(_OPENCODE_BIN_ENV, None)
+        else:
+            os.environ[_OPENCODE_BIN_ENV] = _prev
+        shutil.rmtree(tmp2, ignore_errors=True)
+    assert len(res2.tool_calls) == 1, res2
+    _args2 = json.loads(res2.tool_calls[0]["function"]["arguments"])
+    assert _args2["path"] == "test/x.py", _args2
+    assert 'return "value"' in _args2["content"], _args2
+    assert 'print("done")' in _args2["content"], _args2
+
+    # Scenario 3: arg-tag form parses, and <tool_call> markup never
+    # reaches the token stream (the UI renders tool events itself).
+    tmp3 = Path(tempfile.mkdtemp(prefix="occli-selftest3-"))
+    fake3 = tmp3 / "fake-opencode3"
+    tag_payload = (
+        "writing now <tool_call>write_file<arg_key>path</arg_key>"
+        "<arg_value>test/y.py</arg_value><arg_key>content</arg_key>"
+        '<arg_value>line "one"\nline two\n</arg_value></tool_call> done')
+    fake3.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json\n"
+        "print(json.dumps({'type':'text','part':{'type':'text',"
+        "'text': " + repr(tag_payload) + "}}))\n",
+        encoding="utf-8")
+    fake3.chmod(fake3.stat().st_mode | stat.S_IEXEC)
+    seen_tokens: list[str] = []
+    os.environ[_OPENCODE_BIN_ENV] = str(fake3)
+    try:
+        res3 = chat_stream(
+            _P(), _M(), _E(),  # type: ignore[arg-type]
+            [{"role": "user", "content": "write test/y.py"}],  # type: ignore[list-item]
+            wtools, on_token=seen_tokens.append, timeout=30)
+    finally:
+        if _prev is None:
+            os.environ.pop(_OPENCODE_BIN_ENV, None)
+        else:
+            os.environ[_OPENCODE_BIN_ENV] = _prev
+        shutil.rmtree(tmp3, ignore_errors=True)
+    assert len(res3.tool_calls) == 1, res3
+    _args3 = json.loads(res3.tool_calls[0]["function"]["arguments"])
+    assert _args3["path"] == "test/y.py", _args3
+    assert "tool_call" not in "".join(seen_tokens), seen_tokens
+    assert "writing now" in "".join(seen_tokens), seen_tokens
     print("opencodecli ok")
 
 

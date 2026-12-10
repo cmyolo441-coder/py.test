@@ -9,7 +9,7 @@
 ╚═╝      ╚═════╝ ╚═════╝╚════╝╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝  ╚═╝
 ```
 
-<h1>FullAgent <sup><code>v4.4.3</code></sup></h1>
+<h1>FullAgent <sup><code>v4.4.4</code></sup></h1>
 
 **Advanced Terminal AI Agent — Pure Python, Real Code, World-Class TUI**
 
@@ -49,7 +49,7 @@
  ██╔══╝  ██╔══██║                   │ 3. Ask coding questions, edit code… │
  ██║     ██║  ██║                   │ 4. Be specific for the best results │
  ╚═╝     ╚═╝  ╚═╝                   ╰─────────────────────────────────────╯
-  FullAgent CLI v4.4.3
+  FullAgent CLI v4.4.4
 ```
 
 While a swarm is running the frame shows the Qoder-style board and footer:
@@ -117,7 +117,7 @@ without artificial animation delays.
  ██╔══╝  ██╔══██║                   │ 3. Ask coding questions, edit code, run… │
  ██║     ██║  ██║                   │ 4. Be specific for the best results      │
  ╚═╝     ╚═╝  ╚═╝                   ╰──────────────────────────────────────────╯
-  FullAgent CLI v4.4.3
+  FullAgent CLI v4.4.4
   API key · built-in (Gwarden API)
   DeepSeek V4.1 Flash 1017  ·  high
   ~/Desktop  ·  session a1b2c3d4
@@ -150,7 +150,7 @@ Releases are built by CI from `v*` tags ([build-binaries.yml](.github/workflows/
 the binary is verified with `--version` **and** `--self-check` (every lazily
 imported subsystem is resolved and an Agent is constructed) before the
 release — with Linux x64, Windows x64, macOS arm64 binaries and a wheel —
-is published. The current release is **v4.4.3**.
+is published. The current release is **v4.4.4**.
 
 ## Run
 
@@ -317,6 +317,34 @@ events to the UI. Requirements: `opencode` on PATH (or
 `FULLAGENT_OPENCODE_BIN`) and a logged-in OpenCode account
 (`opencode auth login`). No API key is stored by FullAgent for this
 provider.
+
+### v4.4.4 — CLI-bridge tool calls no longer strand as raw markup
+
+The `devincli`/`opencodecli` tool-call parser used to fail silently on
+the most common real-world shape: a large `write_file` whose JSON
+`content` contained raw newlines or unescaped quotes (strict JSON
+rejects both). The whole `<tool_call>` block then came back as plain
+assistant text — the user saw raw markup dumped in the terminal, the
+turn "finished" after ~2 minutes, and **no file was written**. Fixes:
+
+- JSON decoding is now `strict=False` (raw control characters inside
+  strings are tolerated), and a schema-aware salvage recovers
+  almost-JSON bodies: declared argument keys bound the values, each
+  key accepted once so look-alike text inside file content can't split
+  it, and only `\\"` is unescaped in raw mode so legitimate backslash
+  sequences in code (`\\d`, `\\n` in string literals) survive intact.
+- The OpenCode bridge now instructs the model to prefer the
+  escaping-free `<arg_key>/<arg_value>` form for multiline/large
+  arguments, and to write files over ~200 lines in marker-appended
+  chunks (`# __APPEND_NEXT__` + `edit_file`) instead of one giant call.
+- `<tool_call>` markup is hidden from the live token stream (the UI
+  renders tool events itself), and an unparseable call is retried once
+  silently with a format correction instead of ending the turn.
+
+Verified live through the bridge (muse-ember-1.1-free): a generated
+`write_file` executes and compiles; all parser regression cases
+(valid JSON, raw newlines, unescaped quotes, arg-tag form, look-alike
+keys inside content) pass.
 
 ### v4.4.3 — every working OpenCode free model
 

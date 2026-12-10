@@ -78,7 +78,11 @@ _ARG_TAG_JUNK = re.compile(r"</?(?:arg_key|arg_value)\b[^>]*>", re.IGNORECASE)
 _TOOL_CALL_DISPLAY = re.compile(
     r"<tool_call\b[\s\S]*?(?:</tool_call\s*>|(?=<tool_call\b)|\Z)",
     re.IGNORECASE)
-_JSON = json.JSONDecoder()
+# strict=False: models routinely emit literal newlines/tabs inside JSON
+# string values (a big write_file "content" especially). Strict mode
+# rejects the whole object on the first raw control char, which used to
+# strand the entire <tool_call> as unparsed markup text.
+_JSON = json.JSONDecoder(strict=False)
 
 
 # ---------------------------------------------------------------------------
@@ -521,10 +525,99 @@ def _guess_tool_name(raw: str) -> str:
     return m.group(1) if m else ""
 
 
+def _salvage_value(v: str):
+    """Decode one string-ish value from a malformed JSON-ish body.
+
+    Prefers a strict=False JSON load of the quoted slice (handles both
+    properly-escaped and raw-newline strings). When that fails because
+    the value contains UNESCAPED quotes (typical in a big file body),
+    the last quote delimits the value and the inner text is kept raw —
+    only \\" is unescaped, so legitimate backslash sequences in code
+    (\\d, \\n inside code strings, ...) survive untouched.
+    """
+    v = v.strip()
+    if v[:1] == '"':
+        last = v.rfind('"')
+        if last > 0:
+            try:
+                obj = json.loads(v[:last + 1], strict=False)
+                if isinstance(obj, str):
+                    return obj
+            except ValueError:
+                pass
+            inner = v[1:last]
+            if "\n" in inner:
+                return inner.replace('\\"', '"')
+            return (inner.replace('\\"', '"').replace("\\n", "\n")
+                    .replace("\\t", "\t").replace("\\r", "\r"))
+        return v[1:]
+    return _coerce_value(v)
+
+
+def _salvage_args(segment: str, valid: set | None):
+    """Schema-aware recovery of arguments from a broken JSON object.
+
+    Used when the model emitted a <tool_call> body that is almost JSON
+    but fails to decode (unescaped quotes / raw newlines in a large
+    string argument). Boundaries are the declared ("valid") keys in
+    quoted ``"key":`` form; each key is accepted ONCE (first occurrence)
+    so look-alike text inside a big content value cannot split it.
+    Returns a dict or None.
+    """
+    if valid:
+        pat = re.compile(r'"(' + "|".join(re.escape(k) for k in valid)
+                         + r')"\s*:\s*')
+    else:
+        pat = re.compile(r'"([A-Za-z_]\w*)"\s*:\s*')
+    matches = list(pat.finditer(segment))
+    if not matches:
+        return None
+    out: dict = {}
+    for i, m in enumerate(matches):
+        k = m.group(1)
+        if k in out:
+            continue
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(segment)
+        # If the next match is a repeat of an already-taken key (look-alike
+        # inside content), it is not a real boundary: extend to the next
+        # NEW key or the end of the segment.
+        j = i + 1
+        while j < len(matches) and matches[j].group(1) in (set(out) | {k}):
+            j += 1
+        end = matches[j].start() if j < len(matches) else len(segment)
+        v = segment[m.end():end].strip().rstrip()
+        if v.endswith("}"):
+            v = v[:-1].rstrip()
+        if v.endswith(","):
+            v = v[:-1].rstrip()
+        out[k] = _salvage_value(v)
+    return out or None
+
+
+def _salvage_object_call(text: str, valid: set | None):
+    """Recover (name, args-dict) from a broken ``{"name": ..., "arguments":
+    {...}}`` body. Returns None when no name can be identified."""
+    m = re.search(r'"name"\s*:\s*"([^"]+)"', text)
+    if not m:
+        return None
+    name = m.group(1)
+    am = re.search(r'"(?:arguments|args|parameters|params|input)"\s*:\s*\{',
+                   text[m.end():])
+    if am:
+        segment = text[m.end() + am.end() - 1:]
+    else:
+        brace = text.find("{", m.end())
+        if brace < 0:
+            return name, {}
+        segment = text[brace:]
+    parsed = _salvage_args(segment, valid)
+    return name, (parsed if parsed is not None else {})
+
+
 def _parse_one_call(raw: str, valid: set | None = None) -> dict | None:
     name, args = "", "{}"
     try:
-        obj = json.loads(raw)
+        obj = json.loads(raw, strict=False)
         if isinstance(obj, dict):
             name = str(obj.get("name") or "")
             a = obj.get("arguments", {})
@@ -532,13 +625,26 @@ def _parse_one_call(raw: str, valid: set | None = None) -> dict | None:
     except (ValueError, TypeError):
         text = raw.strip()
         m = _LOOSE_NAME.match(text)
-        if not m:
+        if m:
+            name = m.group(1)
+            rest = text[m.end():].strip()
+            parsed = _parse_loose_args(rest, valid)
+            if parsed is not None:
+                args = json.dumps(parsed, ensure_ascii=False)
+        elif text.startswith("{"):
+            # Almost-JSON object with unescaped quotes inside a big string
+            # argument: strict and loose parsing both fail here, but the
+            # schema-aware salvage can usually recover it intact. Without
+            # this the whole call was dumped as raw markup text and the
+            # tool never ran (the "113s turn, no file written" failure).
+            salvaged = _salvage_object_call(text, valid)
+            if salvaged is not None:
+                name, parsed = salvaged
+                args = json.dumps(parsed, ensure_ascii=False)
+            else:
+                return None
+        else:
             return None
-        name = m.group(1)
-        rest = text[m.end():].strip()
-        parsed = _parse_loose_args(rest, valid)
-        if parsed is not None:
-            args = json.dumps(parsed, ensure_ascii=False)
     if not name:
         return None
     _parse_one_call._seq[0] += 1
@@ -583,6 +689,11 @@ def _parse_loose_args(rest: str, valid: set | None = None):
                 return merged
         except ValueError:
             pass
+        # Broken JSON object (unescaped quotes in a big string arg):
+        # schema-aware salvage beats the lossy pair splitter below.
+        salvaged = _salvage_args(rest, valid)
+        if salvaged:
+            return salvaged
     # Devin-native <arg_key>/<arg_value> pairs — the model's own format.
     # Residual arg tags inside a value (malformed markup) are stripped so
     # they can't leak into e.g. a shell command.

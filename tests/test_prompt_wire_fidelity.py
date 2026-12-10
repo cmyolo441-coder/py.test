@@ -217,7 +217,10 @@ class WireFidelity(unittest.TestCase):
         for m in MODELS:
             prov = _provider(m.provider)
             msgs = _conv()
-            if m.provider == "devin" or "devin" in m.provider:
+            # CLI backends (devin / opencode-cli) have no HTTP wire to
+            # capture: client.chat_stream routes them to a subprocess
+            # backend, so there is no JSON body for FakeSession to record.
+            if m.provider in ("devin", "opencode-cli") or "devin" in m.provider:
                 continue
             self._run(s, lambda: client.chat_stream(prov, m, EFFORTS[2], msgs, None))
         self.assertGreaterEqual(len(s.bodies), 3)
